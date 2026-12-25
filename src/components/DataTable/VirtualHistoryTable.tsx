@@ -1,9 +1,12 @@
 import React, { useRef, useEffect } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Star } from 'lucide-react';
+import { History, SearchX, Star } from 'lucide-react';
 import { useHistoryStore } from '../../stores/useHistoryStore';
 import { useAppStore } from '../../stores/useAppStore';
 import { formatDurationCompact } from '../../utils/formatters';
+import { historyRowTarget } from './historyRowTarget';
+
+const ROW_HEIGHT = 38;
 
 export const VirtualHistoryTable: React.FC = () => {
   const {
@@ -18,36 +21,51 @@ export const VirtualHistoryTable: React.FC = () => {
     selectAllVisible,
     clearSelection,
     openDetail,
+    closeDetail,
     detailVisitId,
     toggleFavoriteUrl,
+    searchArchive,
   } = useHistoryStore();
 
-  const { t, language } = useAppStore();
+  const { t, language, showToast, setCurrentTab } = useAppStore();
+  const ui = (zh: string, en: string) => language === 'en-US' ? en : zh;
+  const filtered = useHistoryStore(s => Boolean(s.search || s.selectedDate || s.selectedTag || s.onlyFavorites ||
+    s.timeRange !== 'all' || s.selectedBrowsers.length || s.selectedProfiles.length));
   const parentRef = useRef<HTMLDivElement>(null);
 
-  // Initialize data on mount
   useEffect(() => {
-    if (items.length === 0) {
-      fetchHistory(true);
-    }
-  }, []);
+    // Cross-page searches may already be in flight or have returned zero hits.
+    const state = useHistoryStore.getState();
+    if (!state.items.length && !state.isLoading && state.hasMore) void fetchHistory(true);
+  }, [fetchHistory]);
 
   const rowVirtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 32, // Compact Windows desktop row height
+    estimateSize: () => ROW_HEIGHT,
     overscan: 25,
   });
 
   const virtualItems = rowVirtualizer.getVirtualItems();
   const lastVirtualIndex = virtualItems.length > 0 ? virtualItems[virtualItems.length - 1].index : -1;
 
-  // Infinite scroll trigger
+  // Keep the same visit under the pointer when the bounded window advances.
+  const previousRows = useRef(items);
+  React.useLayoutEffect(() => {
+    const old = previousRows.current;
+    previousRows.current = items;
+    const body = parentRef.current;
+    if (!body || !old.length || !items.length || old[0] === items[0]) return;
+    const removed = old.indexOf(items[0]);
+    if (removed > 0) body.scrollTop = Math.max(0, body.scrollTop - removed * ROW_HEIGHT);
+  }, [items]);
+
   useEffect(() => {
-    if (items.length > 0 && lastVirtualIndex >= items.length - 15 && hasMore && !isLoading) {
-      fetchHistory(false);
-    }
-  }, [lastVirtualIndex, items.length, hasMore, isLoading]);
+    const body = parentRef.current;
+    if (!body || !items.length || !hasMore || isLoading || lastVirtualIndex < items.length - 15) return;
+    // The virtualizer index can lag one frame behind the scroll correction.
+    if (body.scrollHeight - body.scrollTop - body.clientHeight <= 40 * ROW_HEIGHT) void fetchHistory(false);
+  }, [lastVirtualIndex, items.length, hasMore, isLoading, fetchHistory]);
 
   const allSelected = items.length > 0 && selectedIds.size >= items.length && items.every((i) => selectedIds.has(i.id));
 
@@ -77,10 +95,31 @@ export const VirtualHistoryTable: React.FC = () => {
     return `${year}-${month}-${day} ${hours}:${minutes}`;
   };
 
+  if (items.length === 0 && !isLoading && historyError) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center gap-3 p-6 text-center text-xs">
+        <div className="max-w-md rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300">
+          {historyError}
+        </div>
+        <button
+          type="button"
+          onClick={() => fetchHistory(true)}
+          className="rounded-lg border border-rose-300 px-3 py-1.5 font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-900/50 cursor-pointer"
+        >
+          {t('history.retry')}
+        </button>
+      </div>
+    );
+  }
+
   if (items.length === 0 && !isLoading && !historyError) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center text-slate-400 dark:text-slate-500 text-xs">
-        <p>{t('history.empty')}</p>
+      <div className="flex-1 flex flex-col items-center justify-center gap-3 p-4 text-center text-sm text-slate-600 dark:text-slate-300" role="status">
+        {filtered ? <SearchX size={32} /> : <History size={32} />}
+        <p>{filtered ? ui('没有符合这些条件的记录', 'No visits match these filters') : t('history.empty')}</p>
+        <button type="button" className="archive-link" onClick={() => filtered ? searchArchive('') : setCurrentTab('sources')}>
+          {filtered ? ui('清除筛选并查看全部', 'Clear filters and view all') : t('nav.sources')}
+        </button>
       </div>
     );
   }
@@ -92,7 +131,7 @@ export const VirtualHistoryTable: React.FC = () => {
           <span>{historyError}</span>
           <button
             type="button"
-            onClick={() => fetchHistory(true)}
+            onClick={() => fetchHistory(false)}
             className="shrink-0 rounded border border-rose-300 px-2 py-1 font-medium hover:bg-rose-100 dark:border-rose-800 dark:hover:bg-rose-900/50"
           >
             {t('history.retry')}
@@ -106,7 +145,7 @@ export const VirtualHistoryTable: React.FC = () => {
           {/* Table Header */}
           <div
             role="row"
-            className="h-8 border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/60 grid items-center text-slate-500 font-medium shrink-0 px-2"
+            className="h-9 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 grid items-center text-slate-600 dark:text-slate-300 font-medium shrink-0 pl-2 pr-[18px]"
             style={{ gridTemplateColumns }}
           >
             <div role="columnheader" className="flex items-center justify-center">
@@ -133,7 +172,7 @@ export const VirtualHistoryTable: React.FC = () => {
           </div>
 
           {/* Table Body (Virtualized) */}
-          <div ref={parentRef} role="rowgroup" className="flex-1 overflow-y-auto relative divide-y divide-slate-100 dark:divide-slate-800/40 history-scrollbar">
+          <div ref={parentRef} role="rowgroup" className="flex-1 overflow-y-auto [scrollbar-gutter:stable] [overflow-anchor:none] relative divide-y divide-slate-100 dark:divide-slate-800/40 history-scrollbar">
             <div
               style={{
                 height: `${rowVirtualizer.getTotalSize()}px`,
@@ -152,6 +191,7 @@ export const VirtualHistoryTable: React.FC = () => {
                   <div
                     key={item.id}
                     role="row"
+                    aria-rowindex={virtualRow.index + 2}
                     tabIndex={0}
                     aria-selected={isSelected}
                     aria-label={t('history.open', { item: item.title || item.url || t('nav.history') })}
@@ -160,6 +200,30 @@ export const VirtualHistoryTable: React.FC = () => {
                       // Inputs and buttons inside a row retain their native
                       // Space/Enter behavior; only the row itself opens detail.
                       if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Escape' && detailVisitId !== null && !e.nativeEvent.isComposing &&
+                          !document.querySelector('[role="dialog"][aria-modal="true"]')) {
+                        e.preventDefault();
+                        closeDetail();
+                        return;
+                      }
+                      const body = parentRef.current;
+                      const target = historyRowTarget(e.key, virtualRow.index, items.length, body?.clientHeight ?? 0, ROW_HEIGHT);
+                      if (body && target !== null && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                        e.preventDefault();
+                        if (target === virtualRow.index) return;
+                        const origin = e.currentTarget;
+                        const selector = '[aria-rowindex="' + (target + 2) + '"]';
+                        rowVirtualizer.scrollToIndex(target, { align: 'auto' });
+                        const row = body.querySelector<HTMLElement>(selector);
+                        if (row) row.focus({ preventScroll: true });
+                        else requestAnimationFrame(() => {
+                          // Tall windows can page beyond the overscan. Never steal focus
+                          // from another control while waiting for the row to mount.
+                          if (body !== parentRef.current || (document.activeElement !== origin && document.activeElement !== document.body)) return;
+                          body.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+                        });
+                        return;
+                      }
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         openDetail(item.id);
@@ -206,7 +270,9 @@ export const VirtualHistoryTable: React.FC = () => {
                   className="w-6 flex items-center justify-center shrink-0"
                   onClick={(e) => {
                     e.stopPropagation();
-                    toggleFavoriteUrl(item.url_id);
+                    void toggleFavoriteUrl(item.url_id).catch(() => {
+                      showToast(ui('收藏操作失败，请重试', 'Could not update favorite. Try again.'), 'error');
+                    });
                   }}
                 >
                   <button
@@ -237,13 +303,13 @@ export const VirtualHistoryTable: React.FC = () => {
                 )}
 
                 {columns.title && (
-                  <div role="gridcell" className="flex-1 min-w-[200px] px-2 truncate font-normal text-slate-800 dark:text-slate-200">
+                  <div role="gridcell" title={item.title || item.url} className="flex-1 min-w-[200px] px-2 truncate text-[13px] font-normal text-slate-800 dark:text-slate-200">
                     {item.title || (language === 'en-US' ? '(Untitled)' : '(无标题)')}
                   </div>
                 )}
 
                 {columns.url && (
-                  <div role="gridcell" className="flex-1 min-w-[240px] px-2 truncate font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                  <div role="gridcell" title={item.url} className="flex-1 min-w-[240px] px-2 truncate text-xs text-slate-600 dark:text-slate-400">
                     {item.url}
                   </div>
                 )}
@@ -278,7 +344,7 @@ export const VirtualHistoryTable: React.FC = () => {
 
             {/* Loading Indicator */}
             {isLoading && (
-              <div className="p-2 text-center text-slate-400 text-xs">
+              <div role="status" className="p-2 text-center text-slate-600 dark:text-slate-300 text-xs">
                 {t('history.loading')}
               </div>
             )}

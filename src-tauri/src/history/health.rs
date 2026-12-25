@@ -10,19 +10,35 @@ pub fn build_wayback_url(url: &str) -> String {
 }
 
 /// Literal/local-name policy only: never resolve DNS while filtering history.
+/// Fail-closed: rejects unparseable URLs, non-http(s) schemes, non-global IPs,
+/// single-label hosts (e.g., `localhost`, `intranet`), and internal/local suffixes (ADR 15).
 pub(crate) fn is_non_public_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url) else {
-        return false;
+        return true;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
+    }
     match parsed.host() {
         Some(url::Host::Ipv4(ip)) => is_ip_restricted(&std::net::IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => is_ip_restricted(&std::net::IpAddr::V6(ip)),
         Some(url::Host::Domain(host)) => {
-            host.eq_ignore_ascii_case("localhost")
-                || host.to_ascii_lowercase().ends_with(".localhost")
-                || host.to_ascii_lowercase().ends_with(".local")
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() || !lower.contains('.') {
+                return true;
+            }
+            lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".lan")
+                || lower.ends_with(".localdomain")
+                || lower.ends_with(".home.arpa")
+                || lower.ends_with(".corp")
+                || lower.ends_with(".home")
+                || lower.ends_with(".intranet")
         }
-        None => false,
+        None => true,
     }
 }
 
@@ -85,14 +101,25 @@ pub fn is_safe_public_url(raw_url: &str) -> Result<Url, String> {
     if scheme != "http" && scheme != "https" {
         return Err(format!("不支持的协议类型 '{}'，仅允许 http/https", scheme));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("禁止探测包含内嵌凭据的 URL (SSRF 防护)".to_string());
+    }
 
     match parsed.host() {
         Some(url::Host::Domain(host)) => {
-            let host_lower = host.to_lowercase();
-            if host_lower == "localhost"
+            let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if host_lower.is_empty()
+                || !host_lower.contains('.')
+                || host_lower == "localhost"
                 || host_lower.ends_with(".localhost")
                 || host_lower.ends_with(".local")
                 || host_lower.ends_with(".internal")
+                || host_lower.ends_with(".lan")
+                || host_lower.ends_with(".localdomain")
+                || host_lower.ends_with(".home.arpa")
+                || host_lower.ends_with(".corp")
+                || host_lower.ends_with(".home")
+                || host_lower.ends_with(".intranet")
                 || host_lower.ends_with(".onion")
             {
                 return Err("禁止探测本地与内网保留域名 (SSRF 防护)".to_string());

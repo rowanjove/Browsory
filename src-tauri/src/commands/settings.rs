@@ -18,10 +18,38 @@ const WEBDAV_CONFIG_KEY: &str = "webdav_sync_config";
 const AI_CREDENTIAL_PREFIX: &str = "ai_credential_";
 const AI_EMBEDDING_CREDENTIAL_PREFIX: &str = "ai_embedding_credential_";
 
+fn is_valid_scoped_credential_suffix(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix.len() <= 128
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn is_credential_key(key: &str) -> bool {
     matches!(key, "ai_key" | "ai_embedding_key")
-        || key.starts_with(AI_CREDENTIAL_PREFIX)
-        || key.starts_with(AI_EMBEDDING_CREDENTIAL_PREFIX)
+        || key
+            .strip_prefix(AI_CREDENTIAL_PREFIX)
+            .is_some_and(is_valid_scoped_credential_suffix)
+        || key
+            .strip_prefix(AI_EMBEDDING_CREDENTIAL_PREFIX)
+            .is_some_and(is_valid_scoped_credential_suffix)
+}
+
+pub(crate) fn is_allowed_user_setting_key(key: &str) -> bool {
+    matches!(
+        key,
+        "close_behavior"
+            | "global_shortcut_enabled"
+            | "ai_base_url"
+            | "ai_model"
+            | "ai_presets_cloud"
+            | "ai_presets_local"
+            | "ai_embedding_base_url"
+            | "ai_embedding_model"
+            | "ai_presets_embedding"
+            | WEBDAV_CONFIG_KEY
+    ) || is_credential_key(key)
 }
 
 fn legacy_credential_key(key: &str) -> Option<&'static str> {
@@ -97,6 +125,186 @@ pub struct UpdateCheckResult {
     pub release_url: Option<String>,
     pub notes: Option<String>,
     pub update_available: bool,
+    pub channel: String,
+    pub downgrade_blocked: bool,
+    pub requires_signature_verification: bool,
+    pub auto_install_permitted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<Vec<PrereleaseIdent>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrereleaseIdent {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PrereleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // SemVer 2.0 Section 11.4:
+        // Numeric identifiers compare numerically; numeric ALWAYS has lower precedence than alphanumeric.
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PrereleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_strict_numeric_ident(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // SemVer 2.0: numeric identifiers MUST NOT include leading zeroes (e.g. "00", "01").
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+impl ParsedSemVer {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        if without_v.is_empty() || without_v.len() > 64 {
+            return None;
+        }
+        let (no_build, build_meta) = match without_v.split_once('+') {
+            Some((a, b)) => (a, Some(b)),
+            None => (without_v, None),
+        };
+        if let Some(meta) = build_meta {
+            if meta.is_empty()
+                || meta.split('.').any(|seg| {
+                    seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return None;
+            }
+        }
+        let (core, pre_idents) = match no_build.split_once('-') {
+            Some((c, p)) => {
+                if p.is_empty() {
+                    return None;
+                }
+                let mut idents = Vec::new();
+                for seg in p.split('.') {
+                    if seg.is_empty()
+                        || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        return None;
+                    }
+                    if seg.bytes().all(|b| b.is_ascii_digit()) {
+                        let num = parse_strict_numeric_ident(seg)?;
+                        idents.push(PrereleaseIdent::Numeric(num));
+                    } else {
+                        idents.push(PrereleaseIdent::AlphaNumeric(seg.to_string()));
+                    }
+                }
+                (c, Some(idents))
+            }
+            None => (no_build, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        Some(Self {
+            major: parse_strict_numeric_ident(parts[0])?,
+            minor: parse_strict_numeric_ident(parts[1])?,
+            patch: parse_strict_numeric_ident(parts[2])?,
+            prerelease: pre_idents,
+        })
+    }
+}
+
+impl Ord for ParsedSemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater, // release > prerelease
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for ParsedSemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// T71: Strict SemVer update policy evaluator:
+/// - Rejects downgrades and identical versions
+/// - Enforces release channel (`stable` blocks prereleases)
+/// - Rejects untrusted non-official release URLs
+/// - Never permits auto-installing unsigned updates (`auto_install_permitted = false`).
+pub fn evaluate_release_update(
+    current_version: &str,
+    candidate_tag: &str,
+    channel: &str,
+    is_prerelease_flag: bool,
+    raw_html_url: Option<&str>,
+    notes: Option<String>,
+) -> UpdateCheckResult {
+    let normalized_channel = if channel.eq_ignore_ascii_case("beta") {
+        "beta".to_string()
+    } else {
+        "stable".to_string()
+    };
+    let trimmed_tag = candidate_tag.trim();
+    let trusted_url = raw_html_url.and_then(|u| validate_release_html_url(u, trimmed_tag));
+    let current = ParsedSemVer::parse(current_version);
+    let candidate = ParsedSemVer::parse(trimmed_tag);
+
+    let (latest_version, update_available, downgrade_blocked) = match (current, candidate) {
+        (Some(cur), Some(cand)) => {
+            let candidate_is_pre = is_prerelease_flag || cand.prerelease.is_some();
+            let clean_tag = trimmed_tag
+                .strip_prefix('v')
+                .unwrap_or(trimmed_tag)
+                .to_string();
+            if cand < cur {
+                (Some(clean_tag), false, true)
+            } else if cand == cur
+                || (normalized_channel == "stable" && candidate_is_pre)
+                || trusted_url.is_none()
+            {
+                (Some(clean_tag), false, false)
+            } else {
+                (Some(clean_tag), true, false)
+            }
+        }
+        _ => (None, false, false),
+    };
+
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version,
+        release_url: trusted_url,
+        notes,
+        update_available,
+        channel: normalized_channel,
+        downgrade_blocked,
+        requires_signature_verification: true,
+        auto_install_permitted: false,
+    }
 }
 
 #[tauri::command]
@@ -126,19 +334,37 @@ pub async fn get_app_info(db: State<'_, DbState>) -> AppResult<AppInfo> {
 
 #[tauri::command]
 pub fn quit_application(app: tauri::AppHandle) {
-    app.exit(0);
+    crate::graceful_quit(app);
 }
 
-fn validate_release_html_url(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    if parsed.scheme() == "https"
-        && parsed.host_str() == Some("github.com")
-        && parsed.path().starts_with("/rowanjove/browsory/")
+fn validate_release_html_url(raw: &str, expected_tag: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
     {
-        Some(parsed.to_string())
-    } else {
-        None
+        return None;
     }
+    const EXPECTED_PREFIX: &str = "/rowanjove/browsory/releases/tag/";
+    let path = parsed.path();
+    let prefix = path.get(..EXPECTED_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(EXPECTED_PREFIX) {
+        return None;
+    }
+    let tag_path = path.get(EXPECTED_PREFIX.len()..)?;
+    if tag_path.is_empty() || tag_path.contains('/') {
+        return None;
+    }
+    // Tag in release URL must strictly match the candidate release tag (with or without leading 'v').
+    let norm_url_tag = tag_path.strip_prefix('v').unwrap_or(tag_path);
+    let norm_expected = expected_tag.strip_prefix('v').unwrap_or(expected_tag);
+    if norm_url_tag.is_empty() || norm_url_tag != norm_expected {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 #[tauri::command]
@@ -165,29 +391,25 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let body = read_response_body_limited(resp, 512 * 1024).await?;
     let json: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| format!("解析更新信息失败: {}", e))?;
-    let tag = json
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim_start_matches('v')
-        .to_string();
-    let html_url = json
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .and_then(validate_release_html_url);
+    let tag = json.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+    let is_prerelease = json
+        .get("prerelease")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let raw_html_url = json.get("html_url").and_then(|v| v.as_str());
     let notes = json
         .get("body")
         .and_then(|v| v.as_str())
         .map(|s| s.chars().take(1200).collect::<String>());
 
-    let update_available = !tag.is_empty() && tag != current_version;
-    Ok(UpdateCheckResult {
-        current_version,
-        latest_version: if tag.is_empty() { None } else { Some(tag) },
-        release_url: html_url,
+    Ok(evaluate_release_update(
+        &current_version,
+        tag,
+        "stable",
+        is_prerelease,
+        raw_html_url,
         notes,
-        update_available,
-    })
+    ))
 }
 
 #[tauri::command]
@@ -232,6 +454,11 @@ pub async fn get_setting(key: String, db: State<'_, DbState>) -> AppResult<Optio
 #[tauri::command]
 pub async fn set_setting(key: String, value: String, db: State<'_, DbState>) -> AppResult<()> {
     let operation = db.begin_operation()?;
+    if !is_allowed_user_setting_key(&key) {
+        return Err(crate::error::AppError::Security(
+            "该设置键不在允许的用户配置白名单中，已拒绝写入".into(),
+        ));
+    }
     let db = db.inner().clone();
     super::blocking::run(move || {
         operation.check()?;
@@ -303,22 +530,39 @@ pub async fn set_setting(key: String, value: String, db: State<'_, DbState>) -> 
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AiRequestPayload {
+    #[serde(default)]
     pub prompt: String,
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub evidence_visit_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub include_urls: bool,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
-#[tauri::command]
-pub async fn call_ai_completion(
-    payload: AiRequestPayload,
-    db: State<'_, DbState>,
+pub(crate) async fn execute_ai_completion_checked(
+    prompt: String,
+    system_prompt: Option<String>,
+    expected_policy_rev: i64,
+    db: &DbState,
+    operation: &crate::security::session::VaultOperation,
 ) -> Result<String, String> {
-    let operation = db.begin_operation().map_err(|e| e.to_string())?;
-    operation.run(async {
-
     let app_dir = db.app_dir.clone();
-    let (base_url, model, api_key) = super::blocking::with_operation(&operation, move |operation| {
-        operation.with_conn(|conn| crate::commands::ai::get_ai_credentials(conn, &app_dir))
-    }).await.map_err(|e| e.to_string())?;
+    let (base_url, model, api_key, pre_send_rev) =
+        super::blocking::with_operation(operation, move |operation| {
+            operation.with_conn(|conn| {
+                let creds = crate::commands::ai::get_ai_credentials(conn, &app_dir)?;
+                let rev = crate::database::repository::get_privacy_policy_revision(conn)?;
+                Ok((creds.0, creds.1, creds.2, rev))
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if pre_send_rev != expected_policy_rev {
+        return Err("隐私规则或删除记录在发送前发生变更，已取消本次 AI 请求".to_string());
+    }
 
     let trimmed_base = base_url.trim().trim_end_matches('/');
     validate_ai_endpoint(trimmed_base)?;
@@ -329,11 +573,10 @@ pub async fn call_ai_completion(
     }
 
     let endpoint = format!("{}/chat/completions", trimmed_base);
-
-    let safe_prompt = crate::ai::privacy::sanitize_prompt_for_ai(&payload.prompt, is_local);
+    let safe_prompt = crate::ai::privacy::sanitize_prompt_for_ai(&prompt, is_local);
 
     let mut messages = Vec::new();
-    if let Some(sys) = payload.system_prompt {
+    if let Some(sys) = system_prompt {
         messages.push(serde_json::json!({
             "role": "system",
             "content": crate::ai::privacy::sanitize_prompt_for_ai(&sys, is_local),
@@ -374,8 +617,19 @@ pub async fn call_ai_completion(
     let body = read_response_body_limited(resp, MAX_AI_RESPONSE_BYTES)
         .await
         .map_err(|e| e.to_string())?;
-    let json: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|e| format!("响应解析失败: {}", e))?;
+
+    // Re-check policy revision before returning in-flight response.
+    let post_rev = super::blocking::with_operation(operation, move |operation| {
+        operation.with_read_conn(crate::database::repository::get_privacy_policy_revision)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if post_rev != expected_policy_rev {
+        return Err("隐私规则或删除记录在请求期间发生变更，已作废在途 AI 响应".to_string());
+    }
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| format!("响应解析失败: {}", e))?;
 
     let answer = json
         .get("choices")
@@ -387,8 +641,98 @@ pub async fn call_ai_completion(
         .ok_or_else(|| "响应中未包含有效文本内容".to_string())?;
 
     Ok(answer.to_string())
+}
 
-    }).await.map_err(|e| e.to_string())?
+#[tauri::command]
+pub async fn call_ai_completion(
+    payload: AiRequestPayload,
+    db: State<'_, DbState>,
+) -> Result<String, String> {
+    let operation = db.begin_operation().map_err(|e| e.to_string())?;
+    let db_state = db.inner().clone();
+    operation
+        .run(async {
+            let visit_ids = payload
+                .evidence_visit_ids
+                .filter(|ids| !ids.is_empty())
+                .ok_or_else(|| {
+                    "为保护隐私，AI 总结必须通过后端校验的证据 ID 组装上下文，已拒绝自由文本 prompt"
+                        .to_string()
+                })?;
+            let include_urls = payload.include_urls;
+            let is_en = payload.language.as_deref() == Some("en-US");
+
+            let (policy_rev, records) =
+                super::blocking::with_operation(&operation, move |operation| {
+                    operation.with_read_conn(|conn| {
+                        let rev = crate::database::repository::get_privacy_policy_revision(conn)?;
+                        let items =
+                            crate::database::repository::get_ai_authorized_visits_by_ids(conn, &visit_ids)?;
+                        Ok((rev, items))
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+
+            if records.is_empty() {
+                return Err("所选记录均已被删除或受隐私规则保护，未发送至 AI 服务".to_string());
+            }
+
+            let prompt_payload = records
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    let time_str = jiff::Timestamp::from_millisecond(r.visit_time)
+                        .map(|dt| dt.strftime("%H:%M").to_string())
+                        .unwrap_or_default();
+                    let title = if r.title.trim().is_empty() {
+                        if is_en { "Untitled" } else { "无标题" }
+                    } else {
+                        r.title.trim()
+                    };
+                    let url_info = if include_urls {
+                        format!(" ({})", r.url)
+                    } else {
+                        String::new()
+                    };
+                    format!("{}. [{}] {}{} - {}", idx + 1, time_str, title, url_info, r.domain)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let (system_prompt, prompt) = if is_en {
+                (
+                    "You are a concise personal knowledge-management assistant. Summarize the user's browser history into three focused sections:\n\
+                    1. Key Themes & Stack: Group the core technologies, tools, or topics visited.\n\
+                    2. Key Questions & Findings: Infer what problems or research threads the user was investigating.\n\
+                    3. Suggested Next Steps: Recommend targeted follow-up reading or actions.\n\
+                    Reply in concise English bullet points.".to_string(),
+                    format!(
+                        "Below are {} sanitized browser history records:\n\n{}\n\nPlease produce a structured insight report:",
+                        records.len(),
+                        prompt_payload
+                    ),
+                )
+            } else {
+                (
+                    "你是一个专业的个人知识管理助手。请针对用户提供的浏览器历史访问记录，按以下结构生成专业洞察报告：\n\
+                    1. 【核心关注主题与技术栈】：分类归纳用户在此期间最关心的技术、工具或话题；\n\
+                    2. 【关键认知与发现】：用户可能在解决什么具体问题或调研什么方向；\n\
+                    3. 【下一步建议】：针对用户的浏览探索给出延伸阅读或实践建议。\n\
+                    输出保持中文、分点清晰、干练高效。".to_string(),
+                    format!(
+                        "以下是用户的一段浏览器历史记录（共 {} 条）：\n\n{}\n\n请输出结构化洞察报告：",
+                        records.len(),
+                        prompt_payload
+                    ),
+                )
+            };
+
+            execute_ai_completion_checked(prompt, Some(system_prompt), policy_rev, &db_state, &operation)
+                .await
+        })
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -702,15 +1046,25 @@ mod tests {
     fn release_html_url_validation_allows_only_expected_github_repo_https() {
         use super::validate_release_html_url;
         assert_eq!(
-            validate_release_html_url("https://github.com/rowanjove/browsory/releases/tag/v0.1.3")
-                .as_deref(),
+            validate_release_html_url(
+                "https://github.com/rowanjove/browsory/releases/tag/v0.1.3",
+                "v0.1.3",
+            )
+            .as_deref(),
             Some("https://github.com/rowanjove/browsory/releases/tag/v0.1.3")
         );
-        assert!(
-            validate_release_html_url("http://github.com/rowanjove/browsory/releases").is_none()
-        );
-        assert!(validate_release_html_url("https://evil.example/releases").is_none());
-        assert!(validate_release_html_url("javascript:alert(1)").is_none());
+        assert!(validate_release_html_url(
+            "http://github.com/rowanjove/browsory/releases/tag/v0.1.3",
+            "v0.1.3",
+        )
+        .is_none());
+        assert!(validate_release_html_url(
+            "https://github.com/rowanjove/browsory/issues/1",
+            "v0.1.3",
+        )
+        .is_none());
+        assert!(validate_release_html_url("https://evil.example/releases", "v0.1.3").is_none());
+        assert!(validate_release_html_url("javascript:alert(1)", "v0.1.3").is_none());
     }
 
     #[test]
@@ -841,5 +1195,61 @@ mod tests {
             original,
             webdav_password_secret_key(&config("https://other.example.test/dav", "alice"))
         );
+    }
+
+    #[test]
+    fn t71_semver_update_rejects_downgrade_untrusted_urls_and_unsigned_auto_install() {
+        use super::evaluate_release_update;
+        let trusted = Some("https://github.com/rowanjove/browsory/releases/tag/v0.3.0");
+        let untrusted = Some("https://evil.example/browsory/releases/tag/v0.3.0");
+
+        // Valid upgrade on stable channel
+        let up = evaluate_release_update("0.2.0", "v0.3.0", "stable", false, trusted, None);
+        assert!(up.update_available);
+        assert!(!up.downgrade_blocked);
+        assert!(up.requires_signature_verification);
+        assert!(!up.auto_install_permitted);
+
+        // Downgrade attack MUST be blocked
+        let down = evaluate_release_update("0.3.0", "v0.2.0", "stable", false, trusted, None);
+        assert!(!down.update_available);
+        assert!(down.downgrade_blocked);
+
+        // Same version MUST NOT prompt update
+        let same = evaluate_release_update("0.2.0", "v0.2.0", "stable", false, trusted, None);
+        assert!(!same.update_available);
+        assert!(!same.downgrade_blocked);
+
+        // Stable channel MUST ignore prereleases
+        let pre_stable =
+            evaluate_release_update("0.2.0", "v0.3.0-beta.1", "stable", true, trusted, None);
+        assert!(!pre_stable.update_available);
+
+        // Beta channel accepts strictly higher prerelease with matching release tag URL,
+        // rejects mismatched release URL, and rejects prerelease of current stable.
+        let trusted_beta = Some("https://github.com/rowanjove/browsory/releases/tag/v0.3.0-beta.1");
+        let pre_beta =
+            evaluate_release_update("0.2.0", "v0.3.0-beta.1", "beta", true, trusted_beta, None);
+        assert!(pre_beta.update_available);
+        let pre_beta_mismatch =
+            evaluate_release_update("0.2.0", "v0.3.0-beta.1", "beta", true, trusted, None);
+        assert!(!pre_beta_mismatch.update_available);
+        assert!(pre_beta_mismatch.release_url.is_none());
+        let pre_down =
+            evaluate_release_update("0.2.0", "v0.2.0-beta.9", "beta", true, trusted, None);
+        assert!(!pre_down.update_available);
+        assert!(pre_down.downgrade_blocked);
+
+        // Untrusted release URL MUST fail closed
+        let evil = evaluate_release_update("0.2.0", "v0.3.0", "stable", false, untrusted, None);
+        assert!(!evil.update_available);
+        assert!(evil.release_url.is_none());
+
+        // Official GitHub repository casing (`rowanjove/Browsory`) MUST be accepted
+        let official_cased = Some("https://github.com/rowanjove/Browsory/releases/tag/v0.3.0");
+        let up_cased =
+            evaluate_release_update("0.2.0", "v0.3.0", "stable", false, official_cased, None);
+        assert!(up_cased.update_available);
+        assert_eq!(up_cased.release_url.as_deref(), official_cased);
     }
 }

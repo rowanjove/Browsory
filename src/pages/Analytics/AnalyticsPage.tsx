@@ -1,3 +1,4 @@
+import { openWebPage } from '../../services/openWebPage';
 import React, { useEffect, useState, useRef } from 'react';
 import {
   Globe,
@@ -59,7 +60,7 @@ const PanelError: React.FC<{ message: string; onRetry: () => void; staleRange?: 
 export const AnalyticsPage: React.FC = () => {
   const { showToast, setCurrentTab, language } = useAppStore();
   const ui = (zh: string, en: string) => (language === 'en-US' ? en : zh);
-  const { setSearch } = useHistoryStore();
+  const searchArchive = useHistoryStore(state => state.searchArchive);
 
   const [activeView, setActiveView] = useState<'overview' | 'interests' | 'sessions' | 'on_this_day'>('overview');
   const [days, setDays] = useState<number>(30); // Default 30 days
@@ -247,8 +248,19 @@ export const AnalyticsPage: React.FC = () => {
     }
   }, [activeView, days, onThisDayDate, selectedYear, currentPage]);
 
+  const refreshing = activeView === 'overview' ? isLoading || isLoadingRanking
+    : activeView === 'sessions' ? isLoadingSessions
+    : activeView === 'interests' ? isLoadingInterests : isLoadingOnThisDay;
+  const refreshView = () => {
+    if (activeView === 'sessions') return fetchSessions(days);
+    if (activeView === 'interests') return fetchInterests(days);
+    if (activeView === 'on_this_day') return fetchOnThisDayData(onThisDayDate, selectedYear, currentPage);
+    void fetchAnalytics(days);
+    void fetchRanking(days, rankingLimit);
+  };
+
   const handleSearchClick = (keyword: string) => {
-    setSearch(keyword);
+    searchArchive(keyword);
     setCurrentTab('history');
   };
 
@@ -280,19 +292,20 @@ export const AnalyticsPage: React.FC = () => {
       : ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-slate-50 dark:bg-slate-900 overflow-y-auto p-6 text-xs select-none">
+    <div className="flex-1 flex flex-col h-full bg-slate-50 dark:bg-slate-950 overflow-y-auto p-6 text-xs select-none">
       {/* Header with time scope selector & View Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
         <div className="flex flex-col gap-1">
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-base font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              <span>{ui('统计分析', 'Analytics')}</span>
+              <span>{ui('数据洞察', 'Analytics')}</span>
             </h1>
 
             {/* View Switcher */}
-            <div className="flex items-center bg-slate-200/80 dark:bg-slate-800 p-0.5 rounded-lg text-xs">
+            <div className="flex flex-wrap items-center bg-slate-200/80 dark:bg-slate-800 p-1 rounded-xl text-xs">
               <button
+                aria-pressed={activeView === 'overview'}
                 onClick={() => setActiveView('overview')}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-md transition font-medium ${
                   activeView === 'overview'
@@ -304,6 +317,7 @@ export const AnalyticsPage: React.FC = () => {
                 <span>{ui('概览统计', 'Overview')}</span>
               </button>
               <button
+                aria-pressed={activeView === 'interests'}
                 onClick={() => setActiveView('interests')}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-md transition font-medium ${
                   activeView === 'interests'
@@ -315,6 +329,7 @@ export const AnalyticsPage: React.FC = () => {
                 <span>{ui('兴趣演化', 'Interests')}</span>
               </button>
               <button
+                aria-pressed={activeView === 'sessions'}
                 onClick={() => setActiveView('sessions')}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-md transition font-medium ${
                   activeView === 'sessions'
@@ -326,6 +341,7 @@ export const AnalyticsPage: React.FC = () => {
                 <span>{ui('研究会话', 'Sessions')}</span>
               </button>
               <button
+                aria-pressed={activeView === 'on_this_day'}
                 onClick={() => setActiveView('on_this_day')}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-md transition font-medium ${
                   activeView === 'on_this_day'
@@ -338,16 +354,16 @@ export const AnalyticsPage: React.FC = () => {
               </button>
             </div>
           </div>
-          <p className="text-slate-500">
+          {activeView === 'overview' && <p className="text-slate-600 dark:text-slate-400">
             {ui(
               `本地统计 · 当前区间累计 ${data?.total_visits.toLocaleString() ?? '...'} 次访问`,
               `Local analytics · ${data?.total_visits.toLocaleString() ?? '...'} visits in range`,
             )}
-          </p>
+          </p>}
         </div>
 
         <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 bg-white dark:bg-slate-800">
+          {activeView !== 'on_this_day' && <div className="flex items-center gap-1 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 bg-white dark:bg-slate-800">
             <Calendar className="w-3.5 h-3.5 text-slate-400" />
             <select
               value={days}
@@ -361,29 +377,25 @@ export const AnalyticsPage: React.FC = () => {
               <option value={365}>{ui('最近 365 天', 'Last 365 days')}</option>
               <option value={0}>{ui('全量历史记录', 'All history')}</option>
             </select>
-          </div>
+          </div>}
 
           <button
-            onClick={() => {
-              fetchAnalytics(days);
-              fetchRanking(days, rankingLimit);
-              if (activeView === 'sessions') fetchSessions(days);
-            }}
-            disabled={isLoading || isLoadingSessions}
+            onClick={refreshView}
+            disabled={refreshing}
             className="p-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition"
             title={ui('刷新统计', 'Refresh analytics')}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading || isLoadingSessions ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
 
-      {isLoading && !data ? (
+      {activeView === 'overview' && isLoading && !data ? (
         <div className="flex-1 flex items-center justify-center py-24 text-slate-400 gap-2">
           <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400" />
           <span>{ui('正在加载统计数据...', 'Loading analytics...')}</span>
         </div>
-      ) : analyticsError && !data ? (
+      ) : activeView === 'overview' && analyticsError && !data ? (
         <div className="mt-5">
           <PanelError message={analyticsError} onRetry={() => fetchAnalytics(days)} />
         </div>
@@ -399,7 +411,7 @@ export const AnalyticsPage: React.FC = () => {
           {/* 1. Extended KPI Cards (5 Metrics) */}
           <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
             {/* Total Visits with Period Growth */}
-            <div className="bg-white dark:bg-slate-800 p-3.5 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-1.5">
+            <div className="archive-card p-3.5 flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-slate-400">
                 <span className="text-[11px] font-medium">{ui('总访问量', 'Total visits')}</span>
                 <Activity className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
@@ -436,7 +448,7 @@ export const AnalyticsPage: React.FC = () => {
             </div>
 
             {/* Unique URLs */}
-            <div className="bg-white dark:bg-slate-800 p-3.5 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-1.5">
+            <div className="archive-card p-3.5 flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-slate-400">
                 <span className="text-[11px] font-medium">{ui('独立网页数', 'Unique pages')}</span>
                 <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
@@ -452,7 +464,7 @@ export const AnalyticsPage: React.FC = () => {
             </div>
 
             {/* Unique Domains */}
-            <div className="bg-white dark:bg-slate-800 p-3.5 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-1.5">
+            <div className="archive-card p-3.5 flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-slate-400">
                 <span className="text-[11px] font-medium">{ui('独立域名数', 'Unique domains')}</span>
                 <Globe className="w-3.5 h-3.5 text-cyan-500" />
@@ -466,7 +478,7 @@ export const AnalyticsPage: React.FC = () => {
             </div>
 
             {/* Active Days */}
-            <div className="bg-white dark:bg-slate-800 p-3.5 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-1.5">
+            <div className="archive-card p-3.5 flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-slate-400">
                 <span className="text-[11px] font-medium">{ui('活跃天数', 'Active days')}</span>
                 <Calendar className="w-3.5 h-3.5 text-amber-500" />
@@ -486,7 +498,7 @@ export const AnalyticsPage: React.FC = () => {
             </div>
 
             {/* Revisit Rate */}
-            <div className="bg-white dark:bg-slate-800 p-3.5 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-1.5">
+            <div className="archive-card p-3.5 flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-slate-400">
                 <span className="text-[11px] font-medium">{ui('网页重访率', 'Revisit rate')}</span>
                 <Repeat className="w-3.5 h-3.5 text-emerald-500" />
@@ -501,7 +513,7 @@ export const AnalyticsPage: React.FC = () => {
           </div>
 
           {/* 2. Deep Website Analysis & Ranking (Top 20/50/100) */}
-          <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3">
+          <div className="archive-card p-4 flex flex-col gap-3">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700">
               <div className="flex items-center gap-2">
                 <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
@@ -550,7 +562,7 @@ export const AnalyticsPage: React.FC = () => {
                   />
                 )}
                 <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
+                <table className="site-ranking w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-slate-100 dark:border-slate-700/60 text-slate-400 text-[11px]">
                       <th className="pb-2 font-medium w-12 text-center">{ui('排名', 'Rank')}</th>
@@ -577,14 +589,14 @@ export const AnalyticsPage: React.FC = () => {
                             {idx + 1}
                           </td>
                           <td className="py-2.5 pr-3">
-                            <div className="flex flex-col gap-1 max-w-[280px]">
+                            <div className="flex flex-col gap-1 max-w-[220px] xl:max-w-[280px]">
                               <div className="flex items-center gap-1.5">
                                 <span className="font-semibold text-slate-800 dark:text-slate-200 group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate">
                                   {item.domain}
                                 </span>
                               </div>
                               {/* Mini progress bar */}
-                              <div className="w-36 h-1 bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden">
+                              <div className="w-36 max-w-full h-1 bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden">
                                 <div
                                   className="h-full bg-blue-500/80 group-hover:bg-blue-600 rounded-full transition-all"
                                   style={{ width: `${barPercent}%` }}
@@ -592,19 +604,19 @@ export const AnalyticsPage: React.FC = () => {
                               </div>
                             </div>
                           </td>
-                          <td className="py-2.5 text-right font-mono font-bold text-slate-700 dark:text-slate-200">
+                          <td data-label={ui('访问次数', 'Visits')} className="py-2.5 text-right font-mono font-bold text-slate-700 dark:text-slate-200">
                             {item.visits.toLocaleString()}
                           </td>
-                          <td className="py-2.5 text-right font-mono text-slate-500 dark:text-slate-400">
+                          <td data-label={ui('页面数', 'Pages')} className="py-2.5 text-right font-mono text-slate-500 dark:text-slate-400">
                             {item.unique_urls.toLocaleString()}
                           </td>
-                          <td className="py-2.5 text-right font-mono text-emerald-600 dark:text-emerald-400 font-medium">
+                          <td data-label={ui('重访率', 'Revisit')} className="py-2.5 text-right font-mono text-emerald-600 dark:text-emerald-400 font-medium">
                             {item.revisit_rate}%
                           </td>
-                          <td className="py-2.5 text-right font-mono text-slate-500 dark:text-slate-400">
+                          <td data-label={ui('活跃天数', 'Active days')} className="py-2.5 text-right font-mono text-slate-500 dark:text-slate-400">
                             {ui(`${item.active_days} 天`, `${item.active_days}d`)}
                           </td>
-                          <td className="py-2.5 text-right font-mono text-slate-400 text-[11px]">
+                          <td data-label={ui('最近访问', 'Last visit')} className="py-2.5 text-right font-mono text-slate-400 text-[11px]">
                             {new Date(item.last_visit_time).toLocaleDateString()}
                           </td>
                           <td
@@ -619,7 +631,8 @@ export const AnalyticsPage: React.FC = () => {
                                 {ui('查看详情', 'Details')}
                               </button>
                               <button
-                                onClick={() => handleSearchClick(item.domain)}
+                                aria-label={ui('在历史记录中检索 ', 'Search history for ') + item.domain}
+                                onClick={() => handleSearchClick(`site:${item.domain}`)}
                                 className="p-1 rounded text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
                                 title={ui('在历史记录中检索', 'Search in history')}
                               >
@@ -640,7 +653,7 @@ export const AnalyticsPage: React.FC = () => {
           {/* 4. Domain Dynamics Discovery */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* New Domains */}
-            <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3">
+            <div className="archive-card p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700">
                 <div className="flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-100">
                   <Sparkles className="w-4 h-4 text-emerald-500" />
@@ -689,7 +702,7 @@ export const AnalyticsPage: React.FC = () => {
             </div>
 
             {/* Dormant Domains */}
-            <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3">
+            <div className="archive-card p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700">
                 <div className="flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-100">
                   <History className="w-4 h-4 text-slate-400" />
@@ -707,7 +720,7 @@ export const AnalyticsPage: React.FC = () => {
                   dynamics.dormant_domains.map((dd) => (
                     <div
                       key={dd.domain}
-                      onClick={() => handleSearchClick(dd.domain)}
+                      onClick={() => handleSearchClick(`site:${dd.domain}`)}
                       className="p-2 rounded hover:bg-slate-50 dark:hover:bg-slate-700/50 border border-slate-100 dark:border-slate-800 transition cursor-pointer flex items-center justify-between group"
                     >
                       <div className="flex flex-col gap-0.5 truncate pr-2">
@@ -735,7 +748,7 @@ export const AnalyticsPage: React.FC = () => {
           </div>
 
           {/* 5. Daily Trend Histogram/Chart */}
-          <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3 overflow-hidden">
+          <div className="archive-card p-4 flex flex-col gap-3 overflow-hidden">
             <div className="flex items-center justify-between font-medium text-slate-800 dark:text-slate-200">
               <div className="flex items-center gap-2">
                 <TrendingUp className="w-4 h-4 text-emerald-500" />
@@ -779,7 +792,7 @@ export const AnalyticsPage: React.FC = () => {
                       return (
                         <div
                           key={d.date}
-                          className="flex-1 min-w-[10px] max-w-[32px] h-full flex items-end justify-center group relative"
+                          className="flex-1 min-w-[10px] h-full flex items-end justify-center group relative"
                         >
                           {/* Tooltip */}
                           <div
@@ -789,7 +802,7 @@ export const AnalyticsPage: React.FC = () => {
                           </div>
                           {/* Bar */}
                           <div
-                            className="w-full bg-emerald-500 hover:bg-emerald-600 dark:bg-emerald-600 dark:hover:bg-emerald-500 rounded-t transition-all cursor-pointer min-h-[4px]"
+                            className="w-full max-w-12 bg-emerald-500 hover:bg-emerald-600 dark:bg-emerald-600 dark:hover:bg-emerald-500 rounded-t transition-all min-h-[4px]"
                             style={{ height: `${heightPercent}%` }}
                           />
                         </div>
@@ -806,7 +819,7 @@ export const AnalyticsPage: React.FC = () => {
                       return (
                         <div
                           key={d.date}
-                          className="flex-1 min-w-[10px] max-w-[32px] text-center overflow-visible"
+                          className="flex-1 min-w-[10px] text-center overflow-visible"
                         >
                           {showLabel && (
                             <span
@@ -827,7 +840,7 @@ export const AnalyticsPage: React.FC = () => {
           </div>
 
           {/* 6. 7x24 Weekly-Hourly Heatmap */}
-          <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3">
+          <div className="archive-card p-4 flex flex-col gap-3">
             <div className="flex items-center justify-between font-medium text-slate-800 dark:text-slate-200">
               <div className="flex items-center gap-2">
                 <Flame className="w-4 h-4 text-orange-500" />
@@ -891,7 +904,7 @@ export const AnalyticsPage: React.FC = () => {
           {/* 7. Search Queries & Forgotten Gems Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* Search Query Extraction TOP 20 */}
-            <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3">
+            <div className="archive-card p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between font-medium text-slate-800 dark:text-slate-200">
                 <div className="flex items-center gap-2">
                   <Search className="w-4 h-4 text-blue-600 dark:text-blue-400" />
@@ -931,7 +944,7 @@ export const AnalyticsPage: React.FC = () => {
             </div>
 
             {/* Forgotten Gems */}
-            <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3">
+            <div className="archive-card p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between font-medium text-slate-800 dark:text-slate-200">
                 <div className="flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-amber-500" />
@@ -962,7 +975,7 @@ export const AnalyticsPage: React.FC = () => {
                         </div>
                       </div>
                       <button
-                        onClick={() => tauriApi.openExternalUrl(gem.url)}
+                        onClick={() => openWebPage(gem.url)}
                         className="p-1.5 rounded hover:bg-blue-50 text-slate-400 hover:text-blue-600 dark:hover:bg-slate-600 transition shrink-0"
                         title={ui('在浏览器中重新打开', 'Open in browser')}
                       >
@@ -978,7 +991,7 @@ export const AnalyticsPage: React.FC = () => {
           {/* 8. Browser Usage & 24h Distribution */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* Browser Usage Ratio */}
-            <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3">
+            <div className="archive-card p-4 flex flex-col gap-3">
               <div className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
                 <Compass className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                 <span>{ui('浏览器占比分布', 'Browser share')}</span>
@@ -1006,7 +1019,7 @@ export const AnalyticsPage: React.FC = () => {
             </div>
 
             {/* 24-Hour Distribution */}
-            <div className="bg-white dark:bg-slate-800 p-4 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-3">
+            <div className="archive-card p-4 flex flex-col gap-3">
               <div className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
                 <Clock className="w-4 h-4 text-amber-500" />
                 <span>{ui('24 小时访问时段总热度分布', '24-hour activity distribution')}</span>
@@ -1311,7 +1324,7 @@ export const AnalyticsPage: React.FC = () => {
                 {sessions.map((ses) => (
                 <div
                   key={ses.session_id}
-                  className="bg-white dark:bg-slate-800 p-3.5 rounded border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col gap-2 hover:border-blue-300 dark:hover:border-blue-700 transition"
+                  className="archive-card p-3.5 flex flex-col gap-2 hover:border-blue-300 dark:hover:border-blue-700 transition"
                 >
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
@@ -1370,16 +1383,17 @@ export const AnalyticsPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-slate-500 text-xs">{ui('选择日期:', 'Date:')}</span>
               <input
                 type="date"
                 value={onThisDayDate}
                 onChange={(e) => {
                   const val = e.target.value;
+                  if (!val) return;
+                  setSelectedYear(undefined);
                   setOnThisDayDate(val);
                   setCurrentPage(1);
-                  fetchOnThisDayData(val, selectedYear, 1);
                 }}
                 aria-label={ui('选择日期', 'Select date')}
                 className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-mono font-medium focus:outline-none focus:border-blue-500 cursor-pointer"
@@ -1392,9 +1406,9 @@ export const AnalyticsPage: React.FC = () => {
                   const m = String(today.getMonth() + 1).padStart(2, '0');
                   const d = String(today.getDate()).padStart(2, '0');
                   const todayStr = `${y}-${m}-${d}`;
+                  setSelectedYear(undefined);
                   setOnThisDayDate(todayStr);
                   setCurrentPage(1);
-                  fetchOnThisDayData(todayStr, selectedYear, 1);
                 }}
                 className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs transition cursor-pointer"
               >
@@ -1412,7 +1426,6 @@ export const AnalyticsPage: React.FC = () => {
                 onClick={() => {
                   setSelectedYear(undefined);
                   setCurrentPage(1);
-                  fetchOnThisDayData(onThisDayDate, undefined, 1);
                 }}
                 className={`px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
                   selectedYear === undefined
@@ -1429,7 +1442,6 @@ export const AnalyticsPage: React.FC = () => {
                   onClick={() => {
                     setSelectedYear(yr);
                     setCurrentPage(1);
-                    fetchOnThisDayData(onThisDayDate, yr, 1);
                   }}
                   className={`px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
                     selectedYear === yr
@@ -1495,7 +1507,7 @@ export const AnalyticsPage: React.FC = () => {
                       <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100 transition">
                         <button
                           type="button"
-                          onClick={() => handleSearchClick(item.domain)}
+                          onClick={() => handleSearchClick(`site:${item.domain}`)}
                           className="p-1 rounded text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition cursor-pointer"
                           title={ui('在历史记录中检索该域名', 'Filter history by domain')}
                         >
@@ -1503,7 +1515,7 @@ export const AnalyticsPage: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => tauriApi.openExternalUrl(item.url)}
+                          onClick={() => openWebPage(item.url)}
                           className="p-1 rounded text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition cursor-pointer"
                           title={ui('在默认浏览器中打开', 'Open in browser')}
                         >
@@ -1512,16 +1524,11 @@ export const AnalyticsPage: React.FC = () => {
                       </div>
                     </div>
 
-                    <a
-                      href={item.url}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        tauriApi.openExternalUrl(item.url);
-                      }}
+                    <button type="button" onClick={() => openWebPage(item.url)}
                       className="font-semibold text-slate-800 dark:text-slate-100 text-xs line-clamp-2 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
                     >
                       {item.title || item.url}
-                    </a>
+                    </button>
 
                     <div className="flex items-center justify-between pt-1.5 border-t border-slate-100 dark:border-slate-700/80 text-[11px] text-slate-500">
                       <div className="flex items-center gap-1.5 truncate pr-2">
@@ -1551,7 +1558,6 @@ export const AnalyticsPage: React.FC = () => {
                       onClick={() => {
                         const prev = Math.max(1, currentPage - 1);
                         setCurrentPage(prev);
-                        fetchOnThisDayData(onThisDayDate, selectedYear, prev);
                       }}
                       className="px-3 py-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition text-slate-700 dark:text-slate-200 cursor-pointer"
                     >
@@ -1566,7 +1572,6 @@ export const AnalyticsPage: React.FC = () => {
                       onClick={() => {
                         const next = currentPage + 1;
                         setCurrentPage(next);
-                        fetchOnThisDayData(onThisDayDate, selectedYear, next);
                       }}
                       className="px-3 py-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition text-slate-700 dark:text-slate-200 cursor-pointer"
                     >

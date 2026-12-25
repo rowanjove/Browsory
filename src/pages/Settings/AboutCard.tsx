@@ -1,3 +1,4 @@
+import { openWebPage } from '../../services/openWebPage';
 import React, { useState } from 'react';
 import {
   ShieldCheck,
@@ -79,7 +80,7 @@ export const AboutCard: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => tauriApi.openExternalUrl('https://github.com/rowanjove/Browsory')}
+            onClick={() => openWebPage('https://github.com/rowanjove/Browsory')}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition cursor-pointer"
           >
             <Github className="w-3.5 h-3.5" />

@@ -1,0 +1,34 @@
+{
+  "version": "3.5.10",
+  "upstream_release": "https://github.com/openssl/openssl/releases/tag/openssl-3.5.10",
+  "source_sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+  "configure": [
+    "VC-WIN64A",
+    "no-shared",
+    "no-tests",
+    "no-docs",
+    "no-apps",
+    "no-autoload-config",
+    "no-dso",
+    "no-engine",
+    "no-module",
+    "no-makedepend",
+    "no-filenames",
+    "--prefix=/OpenSSL",
+    "--openssldir=/OpenSSL/ssl"
+  ],
+  "msvc": "14.44.35207",
+  "windows_sdk": "10.0.26100.0\\",
+  "perl": "v5.42.3",
+  "nasm": "NASM version 3.02 compiled on Jun 28 2026",
+  "msvc_source_path_mapping": "/experimental:deterministic /pathmap:<source>=.",
+  "reproducible_flags": [
+    "cl /Brepro",
+    "nasm --reproducible",
+    "lib /Brepro"
+  ],
+  "libraries": {
+    "libssl.lib": "823c44cbfa67e448d356ddca06c85ea5539378a55550a338ffc89d727160facf",
+    "libcrypto.lib": "2fddfbb156f3bc6878b3d67a57f4621448305ee44344195fd6b9aa5afe10b51f"
+  }
+}

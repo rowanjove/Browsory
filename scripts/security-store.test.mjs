@@ -129,7 +129,6 @@ test('a committed plaintext-retirement status survives frontend session invalida
       calls.push([command, args]);
       return new Promise((resolve) => { finish = resolve; });
     } },
-    '@tauri-apps/plugin-opener': { openUrl() {} },
     './vaultSession': session, './mockData': {},
   }, { window: { __TAURI_INTERNALS__: {}, dispatchEvent() {} } });
   const result = tauriApi.retireLegacyPlaintextBackup('test password', '移除旧明文副本');
@@ -138,6 +137,66 @@ test('a committed plaintext-retirement status survives frontend session invalida
   assert.equal(await result, 'completed removal');
   assert.equal(calls[0][0], 'retire_legacy_plaintext_backup');
   assert.equal(calls[0][1].confirmation, '移除旧明文副本');
+});
+
+test('pending passive recovery reaches Rust while the history session stays closed', async () => {
+  const session = loadModule('src/services/vaultSession.ts', {});
+  const calls = [];
+  const { tauriApi } = loadModule('src/services/tauri.ts', {
+    '@tauri-apps/api/core': {
+      async invoke(command) {
+        calls.push(command);
+        return 'synthetic-recovery-key';
+      },
+    },
+    './vaultSession': session, './mockData': {},
+  }, { window: { __TAURI_INTERNALS__: {}, dispatchEvent() {} } });
+  assert.equal(await tauriApi.regeneratePassiveVaultRecoveryKey(), 'synthetic-recovery-key');
+  await assert.rejects(tauriApi.getHistoryPage({}), /已锁定/);
+  assert.deepEqual(calls, ['regenerate_passive_vault_recovery_key']);
+});
+
+test('onboarding imports only a browser profile the user selects', async () => {
+  const chromium = { browser: 'chrome', profile_id: 'Default', profile_name: 'Default', history_path: 'synthetic-chrome', history_size_bytes: 0 };
+  const firefox = { browser: 'firefox', profile_id: 'research', profile_name: 'Research', history_path: 'synthetic-firefox', history_size_bytes: 0 };
+  const states = ['discovery', [chromium, firefox]];
+  const imported = [];
+  let syncAllCalls = 0;
+  let cursor = 0;
+  const { OnboardingWizard } = loadModule('src/components/Onboarding/OnboardingWizard.tsx', {
+    react: { ...React, useEffect() {}, useState(initial) {
+      const index = cursor++;
+      if (!(index in states)) states[index] = initial;
+      return [states[index], (next) => { states[index] = typeof next === 'function' ? next(states[index]) : next; }];
+    } },
+    'lucide-react': new Proxy({}, { get: () => () => null }),
+    '../../services/tauri': { tauriApi: { async importDiscoveredHistory(profile) {
+      imported.push(profile);
+      return { status: 'success', inserted_count: 1 };
+    } } },
+    '../../stores/useSecurityStore': { useSecurityStore: () => ({ triggerSyncAll: () => { syncAllCalls++; } }) },
+    '../../stores/useAppStore': { useAppStore: () => ({ language: 'zh-CN', t: (key) => key, showToast() {} }) },
+    '../../stores/useHistoryStore': { useHistoryStore: { getState: () => ({ async fetchHistory() {} }) } },
+    '../../hooks/useDialogFocus': { useDialogFocus: () => ({ current: null }) },
+    '../../hooks/useSensitiveAction': { useSensitiveAction: () => () => () => {} },
+    '../Common/AppLogo': { AppLogo: () => null },
+  });
+  const nodes = (node) => node && typeof node === 'object'
+    ? [node, ...React.Children.toArray(node.props?.children).flatMap(nodes)] : [];
+  const render = () => { cursor = 0; return nodes(OnboardingWizard({ isOpen: true, onComplete() {} })); };
+  const importButton = (tree) => tree.find((element) =>
+    element.type === 'button' && nodes(element).some((child) => child.type === 'span' && child.props.children === '导入所选配置'));
+  const initial = render();
+  assert.equal(importButton(initial).props.disabled, true);
+  const inputs = initial.filter((element) => element.type === 'input' && element.props.type === 'checkbox');
+  assert.equal(inputs.length, 2);
+  assert.ok(inputs.every((input) => !input.props.checked));
+  inputs[1].props.onChange({ currentTarget: { checked: true } });
+  const button = importButton(render());
+  assert.equal(button.props.disabled, false);
+  await button.props.onClick();
+  assert.deepEqual(imported, [firefox]);
+  assert.equal(syncAllCalls, 0);
 });
 
 function setup(options = {}) {
@@ -228,6 +287,8 @@ function setup(options = {}) {
     },
     async regeneratePassiveVaultRecoveryKey() {
       passiveRegenerated++;
+      options.onPassiveRegeneration?.();
+      if (options.passiveRecoveryGate) await options.passiveRecoveryGate;
       currentKey = replacement;
       return replacement;
     },
@@ -235,12 +296,12 @@ function setup(options = {}) {
     async syncAll() {
       syncs++;
       if (options.syncAllError) throw new Error(options.syncAllError);
-      return [];
+      return options.syncResults ?? [];
     },
     async getRecentImportJobs() { return []; },
   };
   let invalidations = 0;
-  const history = { getState: () => ({ items: [], clearMemoryCache() {}, invalidateSession() { invalidations++; }, async fetchHistory() {} }) };
+  const history = { getState: () => ({ items: [], clearMemoryCache() {}, invalidateSession() { invalidations++; }, async fetchHistory() { options.onFetchHistory?.(); } }) };
   const { useSecurityStore: store } = loadModule('src/stores/useSecurityStore.ts', {
     '../services/tauri': { tauriApi: api }, './useHistoryStore': { useHistoryStore: history },
     '../services/vaultSession': loadModule('src/services/vaultSession.ts', {}),
@@ -250,6 +311,25 @@ function setup(options = {}) {
   });
   return { store, initial, replacement, calls, getBackendStatus: () => status, getSyncs: () => syncs, getRegenerated: () => regenerated, getPassiveRegenerated: () => passiveRegenerated, getInvalidations: () => invalidations };
 }
+
+test('automatic and manual passive recovery in the same session issue one key', async () => {
+  let unblock;
+  let started;
+  const passiveRecoveryGate = new Promise((resolve) => { unblock = resolve; });
+  const requestStarted = new Promise((resolve) => { started = resolve; });
+  const { store, replacement, getPassiveRegenerated } = setup({
+    status: 'unlocked', pending: true, hasDpapiWrap: true,
+    passiveRecoveryGate, onPassiveRegeneration: started,
+  });
+  const startup = store.getState().checkSecurityState();
+  await requestStarted;
+  const retry = store.getState().regeneratePassiveVaultRecoveryKey();
+  unblock();
+  await startup;
+  assert.equal(await retry, replacement);
+  assert.equal(store.getState().pendingRecoveryKey, replacement);
+  assert.equal(getPassiveRegenerated(), 1);
+});
 
 test('restore protects the UI immediately, invalidates history and finishes locked without syncing', async () => {
   let finish;
@@ -319,7 +399,8 @@ test('a pending unlock is followed by the actual backend lock in FIFO order', as
 
 for (const method of ['createVault', 'migrateLegacyDatabase']) {
   test(`${method} keeps recovery screen mounted until backend confirmation`, async () => {
-    const { store, initial, getSyncs } = setup();
+    let policyReads = 0;
+    const { store, initial, getSyncs } = setup({ onSecurityState: () => { policyReads++; } });
     assert.equal(await store.getState()[method]('verified-password'), initial);
     assert.equal(store.getState().isLocked, true);
     assert.equal(store.getState().pendingRecoveryKey, initial);
@@ -327,10 +408,12 @@ for (const method of ['createVault', 'migrateLegacyDatabase']) {
     assert.equal(store.getState().isLocked, true);
     assert.equal(store.getState().hasSyncedAfterStart, false);
     assert.equal(getSyncs(), 0);
+    assert.equal(policyReads, 0);
     await store.getState().confirmVaultRecoveryKey(initial);
     assert.equal(store.getState().isLocked, false);
     assert.equal(store.getState().pendingRecoveryKey, null);
     assert.equal(store.getState().recoveryKeyPending, false);
+    assert.equal(policyReads, 1);
   });
 }
 
@@ -600,4 +683,76 @@ test('first-unlock auto-sync ignores coordinator contention error instead of sho
   assert.equal(getSyncs(), 1);
   assert.equal(store.getState().isSyncing, false);
   assert.equal(store.getState().lastSyncError, null);
+});
+
+test('a no-op sync leaves an empty search alone and a successful insertion refreshes it once', async () => {
+  for (const count of [0, 3]) {
+    let reads = 0;
+    const {store} = setup({
+      status: 'unlocked',
+      onFetchHistory: () => { reads++; },
+      syncResults: [{ status: 'success', inserted_count: count, duplicate_count: 0, failed_count: 0 }],
+    });
+    store.setState({vaultStatus: 'unlocked', isLocked: false});
+    await store.getState().triggerSyncAll();
+    assert.equal(reads, count > 0 ? 1 : 0);
+  }
+});
+
+test('desktop external links require a live session and never fall back to a WebView', async () => {
+  const session = loadModule('src/services/vaultSession.ts', {});
+  const calls = [];
+  const { tauriApi } = loadModule('src/services/tauri.ts', {
+    '@tauri-apps/api/core': { async invoke(name, args) {
+      calls.push([name, args.url]);
+      throw new Error('system refused');
+    } },
+    './vaultSession': session, './mockData': {},
+  }, { window: { __TAURI_INTERNALS__: {}, open: () => calls.push('fallback') } });
+  await assert.rejects(tauriApi.openExternalUrl('https://example.test'), /已锁定/);
+  session.openSensitiveSession();
+  await assert.rejects(tauriApi.openExternalUrl('https://alice:secret@example.test/'));
+  await assert.rejects(tauriApi.openExternalUrl('https://example.test/a\nb'));
+  await assert.rejects(tauriApi.openExternalUrl('https://example.test'), /system refused/);
+  assert.deepEqual(calls, [['open_external_http_url', 'https://example.test/']]);
+});
+
+test('the first home read waits for onboarding to finish, with no background navigation while locked', () => {
+  let onboarding = true;
+  let locked = false;
+  let homeReads = 0;
+  const empty = () => null;
+  const mocks = {
+    react: {
+      ...React,
+      lazy: () => () => { homeReads++; return 'home-data'; },
+      useEffect() {}, useRef: () => ({}),
+      useState: value => [typeof value === 'function' ? value() : value, () => {}],
+    },
+    '@tauri-apps/api/event': {},
+    './stores/useAppStore': { useAppStore: () => ({ currentTab: 'home', t: k => k }) },
+    './stores/useSecurityStore': { useSecurityStore: () => ({ isInitialized: true, isLocked: locked }) },
+    './stores/useHistoryStore': {}, './services/tauri': {},
+    './components/Layout/Sidebar': { Sidebar: () => 'main-navigation' },
+    './components/Layout/WindowBar': { WindowBar: empty },
+    './components/Layout/RunningModal': { RunningModal: empty },
+    './components/Layout/LockScreen': { LockScreen: () => 'locker' },
+    './components/Common/Toast': { ToastContainer: empty },
+    './components/QuickSearch/QuickSearchModal': { QuickSearchModal: empty },
+    './components/Onboarding/OnboardingWizard': { OnboardingWizard: ({ isOpen }) => isOpen ? 'wizard' : null },
+    './components/Layout/CloseConfirmModal': { CloseConfirmModal: empty },
+  };
+  const { App } = loadModule('src/App.tsx', mocks, {
+    localStorage: { getItem: () => onboarding ? null : 'true' },
+  });
+  const render = () => renderToStaticMarkup(React.createElement(App));
+  assert.match(render(), /wizard/);
+  assert.equal(homeReads, 0);
+  assert.doesNotMatch(render(), /main-navigation/);
+  onboarding = false;
+  assert.match(render(), /home-data/);
+  assert.equal(homeReads, 1);
+  locked = true;
+  assert.doesNotMatch(render(), /main-navigation|home-data|wizard/);
+  assert.equal(homeReads, 1);
 });

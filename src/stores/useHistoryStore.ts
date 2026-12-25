@@ -53,6 +53,8 @@ interface HistoryStore {
   isDeleting: boolean;
 
   // Actions
+  searchArchive: (query: string, preset?: 'all' | 'today' | 'last7Days' | 'favorites') => void;
+  resetSourceFilters: () => void;
   setSearch: (search: string) => void;
   setSelectedBrowsers: (browsers: string[]) => void;
   setSelectedProfiles: (profiles: string[]) => void;
@@ -72,6 +74,7 @@ interface HistoryStore {
   selectAllVisible: () => void;
   clearSelection: () => void;
   clearMemoryCache: () => void;
+  invalidateForPolicyChange: () => void;
   invalidateSession: () => void;
 
   openDetail: (visitId: number) => Promise<void>;
@@ -89,21 +92,30 @@ interface HistoryStore {
 }
 
 let fetchSequenceId = 0;
+let historyRevision = 0;
 let sessionEpoch = 0;
 let detailRequestId = 0;
 let collectionRequestId = 0;
+let filterOptionsRequestId = 0;
 
-export const useHistoryStore = create<HistoryStore>((set, get) => ({
+/** Hard upper bound on in-memory history rows kept in Zustand store during long scrolling (T33 / Q4). */
+export const MAX_CACHED_HISTORY_ITEMS = 5000;
+
+const emptyFilters = () => ({
   search: '',
-  selectedBrowsers: [],
-  selectedProfiles: [],
-  timeRange: 'all',
+  selectedBrowsers: [] as string[],
+  selectedProfiles: [] as string[],
+  timeRange: 'all' as TimeRangeKey,
   customStartTime: null,
   customEndTime: null,
   selectedDate: null,
   onlyFavorites: false,
   selectedTag: null,
-  sortBy: 'time_desc',
+  sortBy: 'time_desc' as const,
+});
+
+export const useHistoryStore = create<HistoryStore>((set, get) => ({
+  ...emptyFilters(),
   smartCollections: [],
   activeCollectionId: null,
   availableProfiles: [],
@@ -135,38 +147,55 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
   detailError: null,
   isDeleting: false,
 
+  searchArchive: (query, preset = 'all') => {
+    get().closeDetail();
+    set({
+      ...emptyFilters(),
+      search: query.trim(),
+      timeRange: preset === 'favorites' ? 'all' : preset,
+      onlyFavorites: preset === 'favorites',
+      activeCollectionId: null,
+    });
+    void get().fetchHistory(true);
+  },
+
+  resetSourceFilters: () => {
+    set({ selectedBrowsers: [], selectedProfiles: [], activeCollectionId: null });
+    void get().fetchHistory(true);
+  },
+
   setSearch: (search) => {
-    set({ search, selectedIds: new Set<number>() });
+    set({ search, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
   setSelectedBrowsers: (browsers) => {
-    set({ selectedBrowsers: browsers, selectedIds: new Set<number>() });
+    set({ selectedBrowsers: browsers, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
   setSelectedProfiles: (profiles) => {
-    set({ selectedProfiles: profiles, selectedIds: new Set<number>() });
+    set({ selectedProfiles: profiles, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
   setTimeRange: (timeRange) => {
-    set({ timeRange, selectedDate: null, selectedIds: new Set<number>() });
+    set({ timeRange, selectedDate: null, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
   setCustomTimeRange: (start, end) => {
-    set({ timeRange: 'custom', customStartTime: start, customEndTime: end, selectedDate: null, selectedIds: new Set<number>() });
+    set({ timeRange: 'custom', customStartTime: start, customEndTime: end, selectedDate: null, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
   setSortBy: (sortBy) => {
-    set({ sortBy, selectedIds: new Set<number>() });
+    set({ sortBy, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
   jumpToDate: (dateStr) => {
-    set({ selectedDate: dateStr, selectedIds: new Set<number>() });
+    set({ selectedDate: dateStr, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
@@ -175,7 +204,7 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
     const baseDate = current ? parseLocalDate(current) || new Date() : new Date();
     baseDate.setDate(baseDate.getDate() - 1);
     const prevStr = formatDate(baseDate);
-    set({ selectedDate: prevStr, selectedIds: new Set<number>() });
+    set({ selectedDate: prevStr, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
@@ -184,17 +213,17 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
     const baseDate = current ? parseLocalDate(current) || new Date() : new Date();
     baseDate.setDate(baseDate.getDate() + 1);
     const nextStr = formatDate(baseDate);
-    set({ selectedDate: nextStr, selectedIds: new Set<number>() });
+    set({ selectedDate: nextStr, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
   toggleOnlyFavorites: () => {
-    set((s) => ({ onlyFavorites: !s.onlyFavorites, selectedIds: new Set<number>() }));
+    set((s) => ({ onlyFavorites: !s.onlyFavorites, activeCollectionId: null }));
     get().fetchHistory(true);
   },
 
   setSelectedTag: (tag) => {
-    set({ selectedTag: tag, selectedIds: new Set<number>() });
+    set({ selectedTag: tag, activeCollectionId: null });
     get().fetchHistory(true);
   },
 
@@ -240,8 +269,22 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
     if (!reset && get().isLoading) return;
 
     const seq = ++fetchSequenceId;
+    const revision = historyRevision;
     const requestEpoch = sessionEpoch;
-    set({ isLoading: true, historyError: null, ...(reset ? { hasMore: true } : {}) });
+    set({
+      isLoading: true,
+      historyError: null,
+      ...(reset
+        ? {
+            items: [],
+            selectedIds: new Set<number>(),
+            cursorTime: null,
+            cursorId: null,
+            cursorSortValue: null,
+            hasMore: true,
+          }
+        : {}),
+    });
 
     try {
       const state = get();
@@ -249,51 +292,45 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
       const currentCursorId = reset ? undefined : state.cursorId ?? undefined;
       const currentCursorSortValue = reset ? undefined : state.cursorSortValue ?? undefined;
 
-      let startTime: number | undefined;
-      let endTime: number | undefined;
-
-      if (state.selectedDate) {
-        const selected = parseLocalDate(state.selectedDate);
-        if (selected) {
-          startTime = startOfLocalDay(selected).getTime();
-          endTime = endOfLocalDay(selected).getTime();
-        }
-      } else if (state.timeRange === 'custom') {
-        startTime = state.customStartTime ?? undefined;
-        endTime = state.customEndTime ?? undefined;
-      } else {
-        [startTime, endTime] = calculateTimeRange(state.timeRange);
-      }
-
       const filter: HistoryFilter = {
-        search: state.search.trim() || undefined,
-        browsers: state.selectedBrowsers.length > 0 ? state.selectedBrowsers : undefined,
-        profiles: state.selectedProfiles.length > 0 ? state.selectedProfiles : undefined,
-        start_time: startTime,
-        end_time: endTime,
+        ...state.getCurrentFilter(),
         cursor_time: currentCursorTime,
         cursor_id: currentCursorId,
         cursor_sort_value: currentCursorSortValue,
         limit: 100,
-        only_favorites: state.onlyFavorites ? true : undefined,
-        tag: state.selectedTag || undefined,
-        sort_by: state.sortBy,
       };
 
       const result = await tauriApi.getHistoryPage(filter);
 
       // Discard stale responses if a newer fetch was started
       if (requestEpoch !== sessionEpoch || seq !== fetchSequenceId) return;
+      // A mutation committed after this page was read. Keep the cursor and retry
+      // instead of appending stale deleted rows or old favorite flags.
+      if (revision !== historyRevision) {
+        set({ isLoading: false });
+        return get().fetchHistory(reset);
+      }
 
-      set((prev) => ({
-        items: reset ? result.items : [...prev.items, ...result.items],
-        cursorTime: result.next_cursor_time,
-        cursorId: result.next_cursor_id,
-        cursorSortValue: result.next_cursor_sort_value ?? null,
-        hasMore: result.has_more,
-        isLoading: false,
-        historyError: null,
-      }));
+      set((prev) => {
+        const merged = reset ? result.items : [...prev.items, ...result.items];
+        const boundedItems =
+          merged.length > MAX_CACHED_HISTORY_ITEMS
+            ? merged.slice(merged.length - MAX_CACHED_HISTORY_ITEMS)
+            : merged;
+        const selectedIds = boundedItems !== merged && prev.selectedIds.size
+          ? new Set(boundedItems.filter(row => prev.selectedIds.has(row.id)).map(row => row.id))
+          : prev.selectedIds;
+        return {
+          selectedIds,
+          items: boundedItems,
+          cursorTime: result.next_cursor_time,
+          cursorId: result.next_cursor_id,
+          cursorSortValue: result.next_cursor_sort_value ?? null,
+          hasMore: result.has_more,
+          isLoading: false,
+          historyError: null,
+        };
+      });
     } catch (err) {
       console.error('Failed to fetch history:', err);
       if (requestEpoch === sessionEpoch && seq === fetchSequenceId) {
@@ -332,6 +369,7 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
     fetchSequenceId++;
     detailRequestId++;
     collectionRequestId++;
+    filterOptionsRequestId++;
     set({
       items: [],
       selectedIds: new Set<number>(),
@@ -350,16 +388,29 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
       isLoadingDetail: false,
       detailError: null,
       isDeleting: false,
-      search: '',
-      selectedBrowsers: [],
-      selectedProfiles: [],
-      selectedTag: null,
+      ...emptyFilters(),
       activeCollectionId: null,
-      selectedDate: null,
-      timeRange: 'all',
-      customStartTime: null,
-      customEndTime: null,
-      onlyFavorites: false,
+    });
+  },
+
+  invalidateForPolicyChange: () => {
+    // ADR 15 (Item 10): Immediately clear stale rows, selection, cursors, detail drawer,
+    // and invalidate any in-flight responses BEFORE fetching under the updated privacy policy.
+    fetchSequenceId++;
+    detailRequestId++;
+    set({
+      items: [],
+      selectedIds: new Set<number>(),
+      detailVisitId: null,
+      detailData: null,
+      cursorTime: null,
+      cursorId: null,
+      cursorSortValue: null,
+      hasMore: false,
+      isLoading: false,
+      historyError: null,
+      isLoadingDetail: false,
+      detailError: null,
     });
   },
 
@@ -402,17 +453,18 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
     try {
       const count = await tauriApi.deleteVisits(ids);
       if (requestEpoch !== sessionEpoch) return count;
+      historyRevision++;
+      const openId = get().detailVisitId;
+      if (openId !== null && deletedIds.has(openId)) get().closeDetail();
       set((state) => {
         const nextSelection = new Set(state.selectedIds);
         ids.forEach((id) => nextSelection.delete(id));
-        const detailWasDeleted = state.detailVisitId !== null && deletedIds.has(state.detailVisitId);
         return {
           items: state.items.filter((item) => !deletedIds.has(item.id)),
           selectedIds: nextSelection,
-          detailVisitId: detailWasDeleted ? null : state.detailVisitId,
-          detailData: detailWasDeleted ? null : state.detailData,
         };
       });
+      if (!get().items.length && get().hasMore && get().cursorId != null) void get().fetchHistory();
       return count;
     } finally {
       if (requestEpoch === sessionEpoch) set({ isDeleting: false });
@@ -423,15 +475,26 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
     const requestEpoch = sessionEpoch;
     const isFav = await tauriApi.toggleFavorite(urlId);
     if (requestEpoch !== sessionEpoch) return isFav;
-    set((state) => ({
-      items: state.items.map((item) =>
-        item.url_id === urlId ? { ...item, is_favorite: isFav } : item
-      ),
-      detailData:
-        state.detailData && state.detailData.url_id === urlId
+    historyRevision++;
+    set((state) => {
+      const remove = state.onlyFavorites && !isFav;
+      const selectedIds = remove ? new Set(state.selectedIds) : state.selectedIds;
+      const items = remove
+        ? state.items.filter(item => {
+            if (item.url_id !== urlId) return true;
+            selectedIds.delete(item.id);
+            return false;
+          })
+        : state.items.map(item => item.url_id === urlId ? { ...item, is_favorite: isFav } : item);
+      return {
+        items,
+        selectedIds,
+        detailData: state.detailData?.url_id === urlId
           ? { ...state.detailData, is_favorite: isFav }
           : state.detailData,
-    }));
+      };
+    });
+    if (!get().items.length && get().hasMore && get().cursorId != null) void get().fetchHistory();
     return isFav;
   },
 
@@ -474,11 +537,12 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
   loadFilterOptions: async (force = false) => {
     if (!force && get().hasLoadedFilterOptions) return;
     const requestEpoch = sessionEpoch;
+    const requestId = ++filterOptionsRequestId;
     try {
-      const profiles = await tauriApi.scanBrowsers();
-      if (requestEpoch !== sessionEpoch) return;
-      const names = Array.from(new Set(profiles.map((p) => p.profile_name))).filter(Boolean);
-      const browserIds = Array.from(new Set(profiles.map((profile) => profile.browser)));
+      const sources = await tauriApi.listHistoryFilterSources();
+      if (requestEpoch !== sessionEpoch || requestId !== filterOptionsRequestId) return;
+      const names = Array.from(new Set(sources.map((source) => source.profile))).filter(Boolean);
+      const browserIds = Array.from(new Set(sources.map((source) => source.browser)));
       set({
         availableProfiles: names,
         availableBrowserIds: browserIds,
@@ -526,10 +590,10 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
 
   applyCollection: (col: SmartCollection | null) => {
     if (!col) {
-      set({ activeCollectionId: null });
+      get().searchArchive('');
       return;
     }
-    let extraState: any = {};
+    let extraState: Partial<Pick<HistoryStore, keyof ReturnType<typeof emptyFilters>>> = {};
     if (col.filter_json) {
       try {
         const parsed = JSON.parse(col.filter_json);
@@ -558,26 +622,13 @@ export const useHistoryStore = create<HistoryStore>((set, get) => ({
         };
       } catch (e) {
         console.error('Failed to parse filter_json', e);
-        extraState = {
-          selectedBrowsers: [],
-          selectedProfiles: [],
-          timeRange: 'all',
-          customStartTime: null,
-          customEndTime: null,
-          selectedDate: null,
-          onlyFavorites: false,
-          selectedTag: null,
-          sortBy: 'time_desc',
-        };
       }
     }
+    get().closeDetail();
     set({
+      ...emptyFilters(),
       search: col.query || '',
       activeCollectionId: col.id,
-      selectedIds: new Set<number>(),
-      customStartTime: null,
-      customEndTime: null,
-      selectedDate: null,
       ...extraState,
     });
     get().fetchHistory(true);

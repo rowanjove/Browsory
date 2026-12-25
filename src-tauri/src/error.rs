@@ -29,6 +29,9 @@ pub enum AppError {
     #[error("Sync error: {0}")]
     Sync(String),
 
+    #[error("Consent revoked: {0}")]
+    ConsentRevoked(String),
+
     #[error("Security error: {0}")]
     Security(String),
 

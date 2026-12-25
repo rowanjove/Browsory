@@ -60,6 +60,23 @@ pub fn build_hidden_rule_conditions(
     );
 }
 
+pub fn build_ai_rule_conditions(
+    rules: &[PrivacyRule],
+    domain_col: &str,
+    url_col: &str,
+    conditions: &mut Vec<String>,
+    params: &mut Vec<Box<dyn rusqlite::ToSql>>,
+) {
+    build_rule_conditions(
+        rules,
+        DataScope::Ai,
+        domain_col,
+        url_col,
+        conditions,
+        params,
+    );
+}
+
 pub(super) fn build_rule_conditions(
     rules: &[PrivacyRule],
     scope: DataScope,
@@ -88,12 +105,30 @@ mod tests {
     fn unicode_rules_match_before_ai_limits_and_hidden_queries() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::migrations::run_migrations(&mut conn).unwrap();
-        for (id, path) in [(1, "ÄRZTE"), (2, "ΠΑΘΟΣ"), (3, "БАНК"), (4, "public")] {
+        conn.execute(
+            "INSERT INTO sources(id,browser,profile,source_type,history_path) VALUES(1,'chrome','Default','auto','synthetic')",
+            [],
+        )
+        .unwrap();
+        for (id, path) in [
+            (1, "ÄRZTE"),
+            (2, "ΠΑΘΟΣ"),
+            (3, "БАНК"),
+            (4, "public"),
+            (5, "unreferenced"),
+        ] {
             conn.execute(
                 "INSERT INTO urls(id,url,title,domain) VALUES(?1,?2,'fixture','public.example')",
                 rusqlite::params![id, format!("https://public.example/{path}")],
             )
             .unwrap();
+            if id <= 4 {
+                conn.execute(
+                    "INSERT INTO visits(source_id,url_id,source_visit_id,visit_time,event_hash,imported_at) VALUES(1,?1,?1,1700000000000,?2,0)",
+                    rusqlite::params![id, format!("unicode-rule-ev-{id}")],
+                )
+                .unwrap();
+            }
         }
         for pattern in ["ärzte", "παθος", "банк"] {
             crate::database::repository::add_privacy_rule(&conn, pattern, "hidden").unwrap();

@@ -2,6 +2,7 @@ pub mod connection;
 pub mod encrypt_migration;
 pub mod migrations;
 pub mod models;
+pub mod procedure_m;
 pub mod repository;
 pub mod space;
 pub mod sqlcipher;

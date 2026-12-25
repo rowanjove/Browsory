@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { RefreshCw, CheckCircle2, X, Globe, Layers } from 'lucide-react';
+import { RefreshCw, X, Globe, Layers } from 'lucide-react';
 import { tauriApi } from '../../services/tauri';
 import { createRequestSequence } from '../../services/requestSequence';
 import { useSecurityStore } from '../../stores/useSecurityStore';
@@ -206,10 +206,31 @@ export const SyncCenterModal: React.FC<SyncCenterModalProps> = ({ isOpen, onClos
                           {(s.history_size_bytes / 1024 / 1024).toFixed(2)} MB
                         </td>
                         <td className="py-3 px-4 text-right">
-                          <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400 font-medium">
-                            <CheckCircle2 className="w-3 h-3" />
-                            {ui('已就绪', 'Ready')}
-                          </span>
+                          {s.source_id == null ? (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {ui('仅发现', 'Detected')}
+                            </span>
+                          ) : s.needs_reconsent ? (
+                            <span className="text-amber-600 dark:text-amber-400 font-medium">
+                              {ui('待复核授权', 'Review required')}
+                            </span>
+                          ) : s.collection_mode === 'headless' ? (
+                            <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                              {ui('无头计划采集', 'Headless')}
+                            </span>
+                          ) : s.collection_mode === 'in_app' ? (
+                            <span className="text-blue-600 dark:text-blue-400 font-medium">
+                              {ui('应用内采集', 'In-app')}
+                            </span>
+                          ) : s.collection_mode === 'one_time' ? (
+                            <span className="text-slate-600 dark:text-slate-300">
+                              {ui('一次性导入', 'One-time')}
+                            </span>
+                          ) : (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {ui('已暂停', 'Paused')}
+                            </span>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -254,7 +275,22 @@ export const SyncCenterModal: React.FC<SyncCenterModalProps> = ({ isOpen, onClos
                   ) : (
                     jobs.map((j) => {
                       const dateStr = new Date(j.started_at).toLocaleString();
-                      const isSuccess = j.status === 'success';
+                      const statusTone =
+                        j.status === 'success'
+                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400'
+                          : j.status === 'partial_success'
+                            ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                            : j.status === 'skipped'
+                              ? 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                              : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400';
+                      const statusLabel =
+                        j.status === 'success'
+                          ? ui('成功', 'Success')
+                          : j.status === 'partial_success'
+                            ? ui('部分成功', 'Partial')
+                            : j.status === 'skipped'
+                              ? ui('已跳过', 'Skipped')
+                              : ui('失败', 'Failed');
                       return (
                         <tr title={j.error || undefined} key={j.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition font-mono">
                           <td className="py-2.5 px-4 text-slate-500 dark:text-slate-400 font-sans">
@@ -270,13 +306,9 @@ export const SyncCenterModal: React.FC<SyncCenterModalProps> = ({ isOpen, onClos
                           <td className="py-2.5 px-4 text-right text-slate-400">{j.duplicate_count}</td>
                           <td className="py-2.5 px-4 text-center">
                             <span
-                              className={`inline-block text-[11px] px-2 py-0.5 rounded-md font-sans ${
-                                isSuccess
-                                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400'
-                                  : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400'
-                              }`}
+                              className={`inline-block text-[11px] px-2 py-0.5 rounded-md font-sans ${statusTone}`}
                             >
-                              {isSuccess ? ui('成功', 'Success') : ui('失败', 'Failed')}
+                              {statusLabel}
                             </span>
                           </td>
                         </tr>

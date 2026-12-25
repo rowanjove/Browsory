@@ -207,13 +207,21 @@ impl VaultEnvelope {
 
     /// Atomically persists this envelope to disk
     pub fn save_atomic(&self, app_data_dir: &Path) -> Result<(), String> {
+        self.save_atomic_checked(app_data_dir, || Ok(()))
+    }
+
+    pub(crate) fn save_atomic_checked(
+        &self,
+        app_data_dir: &Path,
+        before_replace: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), String> {
         self.validate_constraints()?;
         let path = Self::envelope_path(app_data_dir);
 
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("序列化保险库信封失败: {}", e))?;
 
-        super::atomic_file::write_atomic(&path, json.as_bytes())
+        super::atomic_file::write_atomic_checked(&path, json.as_bytes(), before_replace)
             .map_err(|e| format!("替换保险库信封失败（原信封保留）: {}", e))?;
 
         Ok(())
@@ -647,7 +655,8 @@ pub fn create_auto_vault_envelope(now_ms: i64) -> Result<(VaultEnvelope, MasterK
     Ok((envelope, master_key))
 }
 
-/// Enrolls DPAPI auto-unlock on an existing unlocked envelope if not already enabled.
+/// Creates the persisted DPAPI wrap of an existing Windows vault for compatibility tests.
+#[cfg(all(test, windows))]
 pub fn enroll_dpapi_wrap(
     envelope: &mut VaultEnvelope,
     master_key: &MasterKey,

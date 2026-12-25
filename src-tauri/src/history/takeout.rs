@@ -1,4 +1,3 @@
-use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -367,9 +366,10 @@ fn parse_json_timestamp(val: &Option<serde_json::Value>, is_msec: bool) -> Optio
 }
 
 fn parse_iso_time(time_str: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(time_str)
-        .or_else(|_| chrono::DateTime::parse_from_str(time_str, "%Y-%m-%d %H:%M:%S %z"))
-        .map(|dt| dt.timestamp_millis())
+    time_str
+        .parse::<jiff::Timestamp>()
+        .or_else(|_| jiff::Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", time_str))
+        .map(|dt| dt.as_millisecond())
         .ok()
 }
 
@@ -540,7 +540,7 @@ pub fn prepare_google_takeout_file_checked(
     Ok(PreparedTakeoutData {
         file_path: file_path.to_path_buf(),
         records,
-        started_at: Utc::now().timestamp_millis(),
+        started_at: jiff::Timestamp::now().as_millisecond(),
     })
 }
 
@@ -551,7 +551,7 @@ pub fn commit_google_takeout_file(
 ) -> AppResult<TakeoutImportSummary> {
     let start_time = Instant::now();
     check_cancelled(&cancelled, "提交")?;
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let total_parsed = prepared.records.len() as u64;
     let path = prepared.file_path.to_string_lossy().to_string();
 
@@ -581,7 +581,16 @@ pub fn commit_google_takeout_file(
                 "#,
                 params![path],
             )?;
-            tx.last_insert_rowid()
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                r#"
+                INSERT OR IGNORE INTO source_consents (
+                    source_id, collection_mode, consent_rev, needs_reconsent, updated_at
+                ) VALUES (?1, 'one_time', 1, 0, ?2)
+                "#,
+                params![id, now],
+            )?;
+            id
         }
     };
 
@@ -589,11 +598,17 @@ pub fn commit_google_takeout_file(
     let mut unknown_time_records = 0u64;
     let mut visits_inserted = 0u64;
     let mut duplicates_skipped = 0u64;
+    let mut excluded_skipped = 0u64;
     let mut failed_count = 0i64;
     let mut max_visit_id = 0i64;
     let mut max_visit_time = 0i64;
+    let max_plausible_visit_time = now.saturating_add(24 * 60 * 60 * 1000);
 
     {
+        let mut is_excluded_stmt = tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM visit_exclusions WHERE event_hash = ?1)",
+        )?;
+
         let mut insert_url_stmt = tx.prepare_cached(
             r#"
             INSERT INTO urls (url, title, domain, normalized_url)
@@ -641,21 +656,27 @@ pub fn commit_google_takeout_file(
             let norm = normalize_url(&url_str);
             let (visit_time_ms, stable_source_visit_id) =
                 checked_visit_time(item, &norm.normalized_url);
-
-            let url_id: i64 = insert_url_stmt.query_row(
-                params![url_str, title_str, norm.domain, norm.normalized_url],
-                |r| r.get(0),
-            )?;
             if stable_source_visit_id < 0 {
                 unknown_time_records += 1;
             }
 
+            // Compute event_hash and verify visit_exclusions BEFORE writing to urls.
             let event_hash = calculate_event_hash(
                 source_id,
                 stable_source_visit_id,
                 visit_time_ms,
                 &norm.normalized_url,
             );
+            if is_excluded_stmt.query_row(params![&event_hash], |row| row.get::<_, bool>(0))? {
+                excluded_skipped += 1;
+                continue;
+            }
+
+            let url_id: i64 = insert_url_stmt.query_row(
+                params![url_str, title_str, norm.domain, norm.normalized_url],
+                |r| r.get(0),
+            )?;
+
             let rows_affected = insert_visit_stmt.execute(params![
                 source_id,
                 url_id,
@@ -671,7 +692,9 @@ pub fn commit_google_takeout_file(
             if rows_affected > 0 {
                 visits_inserted += 1;
                 max_visit_id = max_visit_id.max(stable_source_visit_id);
-                max_visit_time = max_visit_time.max(visit_time_ms);
+                if visit_time_ms <= max_plausible_visit_time {
+                    max_visit_time = max_visit_time.max(visit_time_ms);
+                }
             } else {
                 duplicates_skipped += 1;
             }
@@ -681,11 +704,13 @@ pub fn commit_google_takeout_file(
     check_cancelled(&cancelled, "提交")?;
     let after_urls: i64 = tx.query_row("SELECT COUNT(*) FROM urls", [], |row| row.get(0))?;
     let urls_inserted = (after_urls - before_urls).max(0) as u64;
-    if failed_count > 0 && visits_inserted == 0 && duplicates_skipped == 0 {
+    if failed_count > 0 && visits_inserted == 0 && duplicates_skipped == 0 && excluded_skipped == 0
+    {
         return Err(AppError::Parse(
             "Google Takeout 中没有可导入的网址，已回滚本次导入".into(),
         ));
     }
+    let skipped_total = duplicates_skipped.saturating_add(excluded_skipped);
     tx.execute(
         r#"
         INSERT INTO import_jobs (
@@ -696,20 +721,22 @@ pub fn commit_google_takeout_file(
         params![
             source_id,
             prepared.started_at,
-            Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
             i64::try_from(total_parsed)
                 .map_err(|_| AppError::Security("导入记录数量溢出".into()))?,
             i64::try_from(visits_inserted)
                 .map_err(|_| AppError::Security("导入记录数量溢出".into()))?,
-            i64::try_from(duplicates_skipped)
+            i64::try_from(skipped_total)
                 .map_err(|_| AppError::Security("导入记录数量溢出".into()))?,
             failed_count,
         ],
     )?;
     tx.execute(
         r#"UPDATE sources
-           SET last_visit_id=?1, last_visit_time=?2, last_sync_at=?3
-           WHERE id=?4"#,
+           SET last_visit_id = MAX(COALESCE(last_visit_id, 0), ?1),
+               last_visit_time = MAX(COALESCE(last_visit_time, 0), ?2),
+               last_sync_at = ?3
+           WHERE id = ?4"#,
         params![max_visit_id, max_visit_time, now, source_id],
     )?;
     check_cancelled(&cancelled, "提交")?;
@@ -717,8 +744,8 @@ pub fn commit_google_takeout_file(
 
     let duration_ms = start_time.elapsed().as_millis() as u64;
     info!(
-        "Takeout import complete: parsed {}, visits inserted {}, dupes {}, duration {}ms",
-        total_parsed, visits_inserted, duplicates_skipped, duration_ms
+        "Takeout import complete: parsed {}, visits inserted {}, dupes {}, excluded {}, invalid {}, duration {}ms",
+        total_parsed, visits_inserted, duplicates_skipped, excluded_skipped, failed_count, duration_ms
     );
 
     Ok(TakeoutImportSummary {
@@ -726,6 +753,7 @@ pub fn commit_google_takeout_file(
         urls_inserted,
         visits_inserted,
         duplicates_skipped,
+        excluded_skipped,
         invalid_records_skipped: failed_count as u64,
         unknown_time_records,
         duration_ms,
@@ -743,6 +771,15 @@ pub fn import_google_takeout_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takeout_preserves_ms_and_explicit_offsets() {
+        assert_eq!(parse_iso_time("1970-01-01T00:00:00.123456Z"), Some(123));
+        assert_eq!(parse_iso_time("1970-01-01T05:30:00+05:30"), Some(0));
+        assert_eq!(parse_iso_time("1969-12-31 19:00:00 -0500"), Some(0));
+        assert_eq!(parse_iso_time("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_time("2026-01-01T00:00:00"), None);
+    }
     use std::io::Write;
 
     #[test]

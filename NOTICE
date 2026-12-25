@@ -1,7 +1,7 @@
 Browsory
 Copyright Browsory contributors
 
-This product includes OpenSSL 3.6.3 headers and static libraries.
+This product includes OpenSSL 3.5.10 headers and static libraries.
 Copyright The OpenSSL Project Authors. Licensed under Apache License 2.0.
 In the source tree, the license text is at src-tauri/openssl/LICENSE.txt. Windows packages include OpenSSL-LICENSE.txt beside this NOTICE.
 Project information: https://www.openssl.org/

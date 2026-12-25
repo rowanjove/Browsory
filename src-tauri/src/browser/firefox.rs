@@ -109,6 +109,9 @@ pub fn detect_firefox_profiles(
                             history_size_bytes,
                             last_modified,
                             is_running,
+                            collection_mode: None,
+                            consent_rev: None,
+                            needs_reconsent: false,
                         });
                     }
                 };
@@ -204,6 +207,9 @@ pub fn detect_firefox_profiles(
                     history_size_bytes,
                     last_modified,
                     is_running,
+                    collection_mode: None,
+                    consent_rev: None,
+                    needs_reconsent: false,
                 });
             }
         }
@@ -216,9 +222,17 @@ pub fn read_firefox_history_snapshot(
     conn: &Connection,
     since_unix_ms: i64,
 ) -> AppResult<Vec<RawVisitRecord>> {
+    read_firefox_history_snapshot_dual(conn, since_unix_ms, 0)
+}
+
+pub fn read_firefox_history_snapshot_dual(
+    conn: &Connection,
+    since_unix_ms: i64,
+    prev_last_visit_id: i64,
+) -> AppResult<Vec<RawVisitRecord>> {
     let mut records = Vec::new();
     let mut bytes = 0usize;
-    for_each_firefox_record(conn, since_unix_ms, false, |record| {
+    for_each_firefox_record_dual(conn, since_unix_ms, prev_last_visit_id, false, |record| {
         crate::history::parser::push_buffered_record(&mut records, &mut bytes, record)
     })?;
     info!(
@@ -228,9 +242,10 @@ pub fn read_firefox_history_snapshot(
     Ok(records)
 }
 
-pub(crate) fn for_each_firefox_record<F>(
+pub(crate) fn for_each_firefox_record_dual<F>(
     conn: &Connection,
     since_unix_ms: i64,
+    prev_last_visit_id: i64,
     ordered: bool,
     mut consume: F,
 ) -> AppResult<()>
@@ -241,15 +256,11 @@ where
         .checked_mul(1000)
         .ok_or_else(|| crate::error::AppError::Parse("Firefox 时间范围溢出".into()))?;
     let order = if ordered {
-        " ORDER BY hv.visit_date ASC"
+        " ORDER BY visit_date ASC"
     } else {
         ""
     };
-    let sql=format!("SELECT hv.id,hv.visit_date,COALESCE(hv.from_visit,0),COALESCE(hv.visit_type,0),COALESCE(p.url,''),COALESCE(p.title,'')
-        FROM moz_historyvisits hv JOIN moz_places p ON hv.place_id=p.id WHERE hv.visit_date>=?1{order}");
-    let mut statement = conn.prepare(&sql)?;
-    let mut rows = statement.query(params![since])?;
-    while let Some(row) = rows.next()? {
+    let mut map_and_consume = |row: &rusqlite::Row<'_>| -> AppResult<()> {
         consume(RawVisitRecord {
             source_visit_id: row.get(0)?,
             visit_time_unix_ms: row.get::<_, i64>(1)? / 1000,
@@ -258,7 +269,84 @@ where
             visit_duration: 0,
             url: crate::history::parser::limited_text(row, 4, 64 * 1024)?,
             title: crate::history::parser::limited_text(row, 5, 256 * 1024)?,
-        })?;
+        })
+    };
+
+    if since_unix_ms <= 0 {
+        let sql = format!(
+            "SELECT hv.id, hv.visit_date, COALESCE(hv.from_visit,0), COALESCE(hv.visit_type,0),
+                COALESCE(p.url,''), COALESCE(p.title,'')
+             FROM moz_historyvisits hv JOIN moz_places p ON hv.place_id=p.id{order}"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            map_and_consume(row)?;
+        }
+    } else if prev_last_visit_id > 0 {
+        let sql = format!(
+            "SELECT hv.id, hv.visit_date, COALESCE(hv.from_visit,0), COALESCE(hv.visit_type,0),
+                COALESCE(p.url,''), COALESCE(p.title,'')
+             FROM moz_historyvisits hv JOIN moz_places p ON hv.place_id=p.id
+             WHERE hv.id > ?1
+             UNION ALL
+             SELECT hv.id, hv.visit_date, COALESCE(hv.from_visit,0), COALESCE(hv.visit_type,0),
+                COALESCE(p.url,''), COALESCE(p.title,'')
+             FROM moz_historyvisits hv JOIN moz_places p ON hv.place_id=p.id
+             WHERE hv.visit_date >= ?2 AND hv.id <= ?1{order}"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mut rows = statement.query(params![prev_last_visit_id, since])?;
+        while let Some(row) = rows.next()? {
+            map_and_consume(row)?;
+        }
+    } else {
+        let sql = format!(
+            "SELECT hv.id, hv.visit_date, COALESCE(hv.from_visit,0), COALESCE(hv.visit_type,0),
+                COALESCE(p.url,''), COALESCE(p.title,'')
+             FROM moz_historyvisits hv JOIN moz_places p ON hv.place_id=p.id
+             WHERE hv.visit_date >= ?1{order}"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mut rows = statement.query(params![since])?;
+        while let Some(row) = rows.next()? {
+            map_and_consume(row)?;
+        }
     }
     Ok(())
+}
+
+/// Reads an explicit half-open ID segment `(min_id_exclusive, max_id_inclusive]` from Firefox `moz_historyvisits`
+/// regardless of timestamp, enabling low-ID backfill reconciliation (T21).
+pub fn read_firefox_id_segment(
+    conn: &Connection,
+    min_id_exclusive: i64,
+    max_id_inclusive: i64,
+) -> AppResult<Vec<RawVisitRecord>> {
+    let mut records = Vec::new();
+    let mut bytes = 0usize;
+    let mut stmt = conn.prepare(
+        "SELECT hv.id, hv.visit_date, COALESCE(hv.from_visit,0), COALESCE(hv.visit_type,0),
+                COALESCE(p.url,''), COALESCE(p.title,'')
+         FROM moz_historyvisits hv JOIN moz_places p ON hv.place_id = p.id
+         WHERE hv.id > ?1 AND hv.id <= ?2
+         ORDER BY hv.id ASC",
+    )?;
+    let mut rows = stmt.query(params![min_id_exclusive, max_id_inclusive])?;
+    while let Some(row) = rows.next()? {
+        crate::history::parser::push_buffered_record(
+            &mut records,
+            &mut bytes,
+            RawVisitRecord {
+                source_visit_id: row.get(0)?,
+                visit_time_unix_ms: row.get::<_, i64>(1)? / 1000,
+                from_visit: row.get(2)?,
+                transition: row.get(3)?,
+                visit_duration: 0,
+                url: crate::history::parser::limited_text(row, 4, 64 * 1024)?,
+                title: crate::history::parser::limited_text(row, 5, 256 * 1024)?,
+            },
+        )?;
+    }
+    Ok(records)
 }

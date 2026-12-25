@@ -1,88 +1,240 @@
 use tauri::State;
 
 use crate::browser::{detect_all_browsers, get_all_adapters, DiscoveredProfile};
+use crate::database::models::{
+    CollectionPurpose, Source, SourceCollectionMode, SyncResult, SyncTriggerType,
+};
 use crate::database::repository::{
-    get_or_create_source, list_sources, toggle_source_enabled as repo_toggle_source_enabled,
+    get_or_create_source, get_source_by_id, list_sources,
+    set_source_consent as repo_set_source_consent,
+    toggle_source_enabled as repo_toggle_source_enabled, verify_explicit_import_source,
 };
 use crate::database::DbState;
-use crate::error::AppResult;
-use crate::process::terminate_and_wait;
+use crate::error::{AppError, AppResult};
+
+fn verify_discovered_browser_profile(
+    browser: &str,
+    profile_id: &str,
+    history_path: &str,
+) -> AppResult<DiscoveredProfile> {
+    let adapter = get_all_adapters()
+        .into_iter()
+        .find(|adapter| adapter.browser_id() == browser)
+        .ok_or_else(|| AppError::Browser("未知的浏览器来源".into()))?;
+    adapter
+        .detect_with_running(false)
+        .into_iter()
+        .find(|profile| profile.profile_id == profile_id && profile.history_path == history_path)
+        .ok_or_else(|| AppError::Browser("该浏览器配置已变化，请重新扫描后再操作".into()))
+}
+
+fn reconcile_watcher_for_source(conn: &rusqlite::Connection, source: &Source) -> AppResult<()> {
+    let path = std::path::Path::new(&source.history_path);
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if source.allows(CollectionPurpose::InAppAuto) {
+        crate::history::watcher::watch_history_directory(parent);
+    } else {
+        let remaining_in_parent = list_sources(conn)?.into_iter().any(|other| {
+            other.id != source.id
+                && other.allows(CollectionPurpose::InAppAuto)
+                && std::path::Path::new(&other.history_path).parent() == Some(parent)
+        });
+        if !remaining_in_parent {
+            crate::history::watcher::unwatch_history_directory(parent);
+        }
+    }
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn scan_browsers(db: State<'_, DbState>) -> AppResult<Vec<DiscoveredProfile>> {
     let operation = db.begin_operation()?;
     super::blocking::run(move || {
         operation.check()?;
-
-        let result = (|| {
-            let mut discovered = detect_all_browsers();
-            if discovered.is_empty() {
-                return Ok(discovered);
-            }
-
-            // Match existing sources via concurrent read pool first so Sync Center does not
-            // stall behind write transactions; acquire the write lock only for new profiles.
-            let existing = operation.with_read_conn(list_sources)?;
-            let mut known: std::collections::HashMap<(&str, &str, &str), (i64, bool)> =
-                std::collections::HashMap::with_capacity(existing.len());
-            for src in &existing {
-                known.insert(
+        let mut discovered = detect_all_browsers();
+        if !discovered.is_empty() {
+            let sources = operation.with_read_conn(list_sources)?;
+            let known: std::collections::HashMap<_, _> = sources
+                .iter()
+                .map(|source| {
                     (
-                        src.browser.as_str(),
-                        src.profile.as_str(),
-                        src.history_path.as_str(),
-                    ),
-                    (src.id, src.enabled),
-                );
-            }
-
-            let mut missing_indices = Vec::new();
-            let mut enabled_watch_paths = Vec::new();
-            for (idx, p) in discovered.iter_mut().enumerate() {
-                if let Some(&(id, enabled)) = known.get(&(
-                    p.browser.as_str(),
-                    p.profile_id.as_str(),
-                    p.history_path.as_str(),
+                        (
+                            source.browser.as_str(),
+                            source.profile.as_str(),
+                            source.history_path.as_str(),
+                        ),
+                        (
+                            source.id,
+                            source.collection_mode,
+                            source.consent_rev,
+                            source.needs_reconsent,
+                        ),
+                    )
+                })
+                .collect();
+            for profile in &mut discovered {
+                if let Some(&(id, mode, rev, needs_reconsent)) = known.get(&(
+                    profile.browser.as_str(),
+                    profile.profile_id.as_str(),
+                    profile.history_path.as_str(),
                 )) {
-                    p.source_id = Some(id);
-                    if enabled {
-                        enabled_watch_paths.push(p.history_path.clone());
-                    }
-                } else {
-                    missing_indices.push(idx);
+                    profile.source_id = Some(id);
+                    profile.collection_mode = Some(mode);
+                    profile.consent_rev = Some(rev);
+                    profile.needs_reconsent = needs_reconsent;
                 }
             }
+        }
+        operation.check()?;
+        Ok(discovered)
+    })
+    .await?
+}
 
-            if !missing_indices.is_empty() {
-                operation.with_conn(|conn| {
-                    for idx in missing_indices {
-                        let p = &mut discovered[idx];
-                        if let Ok(src) = get_or_create_source(
-                            conn,
-                            &p.browser,
-                            &p.profile_id,
-                            "auto",
-                            &p.history_path,
-                        ) {
-                            p.source_id = Some(src.id);
-                            if src.enabled {
-                                enabled_watch_paths.push(p.history_path.clone());
-                            }
-                        }
-                    }
-                    Ok(())
+#[tauri::command]
+pub async fn list_bound_sources(db: State<'_, DbState>) -> AppResult<Vec<Source>> {
+    let operation = db.begin_operation()?;
+    super::blocking::run(move || {
+        operation.check()?;
+        let sources = operation.with_read_conn(list_sources)?;
+        operation.check()?;
+        Ok(sources)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn bind_discovered_source(
+    browser: String,
+    profile_id: String,
+    history_path: String,
+    mode: SourceCollectionMode,
+    db: State<'_, DbState>,
+) -> AppResult<Source> {
+    let operation = db.begin_operation()?;
+    let updated = super::blocking::run(move || {
+        operation.check()?;
+        let profile = verify_discovered_browser_profile(&browser, &profile_id, &history_path)?;
+        operation.check()?;
+        let promote_to_browser = matches!(
+            mode,
+            SourceCollectionMode::InApp | SourceCollectionMode::Headless
+        );
+        let initial_type = if promote_to_browser {
+            "browser"
+        } else {
+            "manual"
+        };
+        let source = operation.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let created = get_or_create_source(
+                &tx,
+                &profile.browser,
+                &profile.profile_id,
+                initial_type,
+                &profile.history_path,
+            )?;
+            let updated = repo_set_source_consent(&tx, created.id, mode, promote_to_browser)?;
+            operation.check()?;
+            tx.commit()?;
+            let _ = reconcile_watcher_for_source(conn, &updated);
+            Ok(updated)
+        })?;
+        operation.check()?;
+        Ok::<_, AppError>(source)
+    })
+    .await??;
+    crate::history::watcher::emit_app_event("browsory://auto-sync-updated");
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn set_source_consent(
+    source_id: i64,
+    mode: SourceCollectionMode,
+    db: State<'_, DbState>,
+) -> AppResult<Source> {
+    let operation = db.begin_operation()?;
+    let updated = super::blocking::run(move || {
+        operation.check()?;
+        let existing = operation
+            .with_read_conn(|conn| get_source_by_id(conn, source_id))?
+            .ok_or_else(|| AppError::Browser("未找到指定数据源".into()))?;
+        let wants_continuous = matches!(
+            mode,
+            SourceCollectionMode::InApp | SourceCollectionMode::Headless
+        );
+        let mut promote_manual_to_browser = false;
+        if wants_continuous {
+            if existing.source_type == "takeout" {
+                return Err(AppError::ConsentRevoked(
+                    "Google Takeout 导入仅支持一次性归档，不能开启持续采集".into(),
+                ));
+            }
+            if existing.source_type == "manual" {
+                verify_discovered_browser_profile(
+                    &existing.browser,
+                    &existing.profile,
+                    &existing.history_path,
+                )
+                .map_err(|_| {
+                    AppError::ConsentRevoked(
+                        "手动选择的历史文件仅支持一次性导入，不能开启持续采集".into(),
+                    )
                 })?;
+                promote_manual_to_browser = true;
             }
+        }
+        operation.check()?;
+        let source = operation.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let updated = repo_set_source_consent(&tx, source_id, mode, promote_manual_to_browser)?;
+            operation.check()?;
+            tx.commit()?;
+            let _ = reconcile_watcher_for_source(conn, &updated);
+            Ok(updated)
+        })?;
+        operation.check()?;
+        Ok::<_, AppError>(source)
+    })
+    .await??;
+    crate::history::watcher::emit_app_event("browsory://auto-sync-updated");
+    Ok(updated)
+}
 
-            for history_path in enabled_watch_paths {
-                let path = std::path::Path::new(&history_path);
-                if let Some(parent) = path.parent() {
-                    crate::history::watcher::watch_history_directory(parent);
-                }
-            }
-
-            Ok(discovered)
-        })();
+#[tauri::command]
+pub async fn import_discovered_history(
+    browser: String,
+    profile_id: String,
+    history_path: String,
+    db: State<'_, DbState>,
+) -> AppResult<SyncResult> {
+    let operation = db.begin_operation()?;
+    let db = db.inner().clone();
+    super::blocking::run(move || {
+        operation.check()?;
+        let _lease = crate::history::coordinator::global_sync_coordinator()
+            .acquire_or_reject(SyncTriggerType::Manual)?;
+        let profile = verify_discovered_browser_profile(&browser, &profile_id, &history_path)?;
+        operation.check()?;
+        let source = operation.with_conn(|conn| {
+            get_or_create_source(
+                conn,
+                &profile.browser,
+                &profile.profile_id,
+                "manual",
+                &profile.history_path,
+            )
+        })?;
+        let result = crate::history::sync::sync_registered_source_checked(
+            &db,
+            &operation,
+            &source,
+            std::path::Path::new(&profile.history_path),
+            |tx| verify_explicit_import_source(tx, &source).map(|_| ()),
+        );
         operation.check()?;
         result
     })
@@ -111,29 +263,6 @@ pub async fn check_browser_running(browser: String, db: State<'_, DbState>) -> A
 }
 
 #[tauri::command]
-pub async fn kill_browser(
-    browser: String,
-    force: bool,
-    db: State<'_, DbState>,
-) -> Result<(), String> {
-    let _operation = db.begin_operation().map_err(|e| e.to_string())?;
-    super::blocking::run(move || {
-        _operation.check().map_err(|error| error.to_string())?;
-
-        for adapter in get_all_adapters() {
-            if adapter.browser_id().eq_ignore_ascii_case(&browser)
-                || adapter.display_name().eq_ignore_ascii_case(&browser)
-            {
-                return terminate_and_wait(adapter.process_name(), force, 3500);
-            }
-        }
-        Err(format!("Unknown browser identifier: {}", browser))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
 pub async fn toggle_source_enabled(
     source_id: i64,
     enabled: bool,
@@ -143,37 +272,74 @@ pub async fn toggle_source_enabled(
     super::blocking::run(move || {
         operation.check()?;
 
-        let result = (|| {
+        let result: AppResult<()> = (|| {
             let conn_arc = operation.connection()?;
             let conn = conn_arc.lock()?;
-            let source_opt = crate::database::repository::get_source_by_id(&conn, source_id)?;
             repo_toggle_source_enabled(&conn, source_id, enabled)?;
-
-            if let Some(src) = source_opt {
-                let path = std::path::Path::new(&src.history_path);
-                if let Some(parent) = path.parent() {
-                    if enabled {
-                        crate::history::watcher::watch_history_directory(parent);
-                    } else {
-                        let remaining_in_parent = crate::database::repository::list_sources(&conn)?
-                            .into_iter()
-                            .any(|other| {
-                                other.enabled
-                                    && other.id != source_id
-                                    && std::path::Path::new(&other.history_path).parent()
-                                        == Some(parent)
-                            });
-                        if !remaining_in_parent {
-                            crate::history::watcher::unwatch_history_directory(parent);
-                        }
-                    }
-                }
+            if let Some(updated) = get_source_by_id(&conn, source_id)? {
+                let _ = reconcile_watcher_for_source(&conn, &updated);
             }
-
             Ok(())
         })();
         operation.check()?;
         result
+    })
+    .await??;
+    crate::history::watcher::emit_app_event("browsory://auto-sync-updated");
+    Ok(())
+}
+
+fn external_http_url(raw: &str) -> AppResult<url::Url> {
+    let invalid = || AppError::Browser("仅允许打开不含凭据的 HTTP(S) 网页".into());
+    if raw.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| invalid())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(parsed)
+}
+
+#[cfg(windows)]
+fn launch_http_url(url: &url::Url) -> AppResult<()> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let target: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
+    // SAFETY: the validated URL is a NUL-terminated UTF-16 buffer alive for the
+    // call. No shell command line, parameters or working directory are supplied.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::core::w!("open"),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(AppError::Browser("系统未能打开网页".into()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn launch_http_url(url: &url::Url) -> AppResult<()> {
+    open::that(url.as_str()).map_err(|_| AppError::Browser("系统未能打开网页".into()))
+}
+
+#[tauri::command]
+pub async fn open_external_http_url(url: String, db: State<'_, DbState>) -> AppResult<()> {
+    let operation = db.begin_operation()?;
+    super::blocking::run(move || {
+        let target = external_http_url(&url)?;
+        operation.check()?;
+        launch_http_url(&target)
     })
     .await?
 }
@@ -268,7 +434,13 @@ pub async fn import_history_file(
                 get_or_create_source(&conn, &b_name, &p_name, "manual", &file_path)?
             };
 
-            crate::history::sync::sync_registered_source(&db, &operation, &source, &path)
+            crate::history::sync::sync_registered_source_checked(
+                &db,
+                &operation,
+                &source,
+                &path,
+                |tx| verify_explicit_import_source(tx, &source).map(|_| ()),
+            )
         })();
         operation.check()?;
         result
@@ -437,8 +609,13 @@ operation.check().map_err(|error| error.to_string())?;
                 }
             };
 
-            let sync_res =
-                crate::history::sync::sync_registered_source(&db, &operation, &source, &path);
+            let sync_res = crate::history::sync::sync_registered_source_checked(
+                &db,
+                &operation,
+                &source,
+                &path,
+                |tx| verify_explicit_import_source(tx, &source).map(|_| ()),
+            );
 
             match sync_res {
                 Ok(res) => {
@@ -483,4 +660,35 @@ operation.check().map_err(|error| error.to_string())?;
     result
 
 }).await.map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod external_url_tests {
+    use super::*;
+
+    #[test]
+    fn permits_only_canonical_web_urls_without_credentials() {
+        for raw in [
+            "file:///C:/file",
+            "mailto:user@example.test",
+            "custom://host",
+            "https://user:secret@example.test",
+            "https://example.test/\n",
+            "https://",
+            "invalid",
+        ] {
+            let error = external_http_url(raw).unwrap_err().to_string();
+            assert!(!error.contains("secret"));
+        }
+        assert_eq!(
+            external_http_url(" HTTPS://Example.test/a b?x=1&y=2 ")
+                .unwrap()
+                .as_str(),
+            "https://example.test/a%20b?x=1&y=2"
+        );
+        assert_eq!(
+            external_http_url("http://localhost:8000").unwrap().as_str(),
+            "http://localhost:8000/"
+        );
+    }
 }

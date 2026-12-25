@@ -1,7 +1,8 @@
 pub mod crypto;
+pub mod remote_backup;
+pub mod replication;
 pub mod webdav;
 
-use chrono::Utc;
 use rand::RngCore;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -255,7 +256,7 @@ pub async fn upload_and_sync(
             uploaded_items: 0,
             downloaded_items: 0,
             message: "本地没有可同步的收藏、标签或智能集合；未上传空同步包".into(),
-            timestamp: Utc::now().timestamp_millis(),
+            timestamp: jiff::Timestamp::now().as_millisecond(),
         });
     }
 
@@ -273,7 +274,7 @@ pub async fn upload_and_sync(
         device_id: device_id.clone(),
         device_name: whoami_host_name(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        last_sync_time: Utc::now().timestamp_millis(),
+        last_sync_time: jiff::Timestamp::now().as_millisecond(),
         items_count,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -294,7 +295,7 @@ pub async fn upload_and_sync(
             "已加密上传本设备 {} 项数据；双向远端下载与合并尚未实现，本次不视为同步完成",
             items_count
         ),
-        timestamp: Utc::now().timestamp_millis(),
+        timestamp: jiff::Timestamp::now().as_millisecond(),
     })
 }
 

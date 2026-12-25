@@ -12,7 +12,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { tauriApi } from '../../services/tauri';
-import { WebDavConfig, SyncStatusReport } from '../../types';
+import { WebDavConfig, SyncStatusReport, WebDavCapabilities, SyncDevice, SyncConflictRecord } from '../../types';
 import { useAppStore } from '../../stores/useAppStore';
 
 export const WebdavSyncCard: React.FC = () => {
@@ -33,6 +33,24 @@ export const WebdavSyncCard: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; msg: string } | null>(null);
   const [syncReport, setSyncReport] = useState<SyncStatusReport | null>(null);
+  const [capabilities, setCapabilities] = useState<WebDavCapabilities | null>(null);
+  const [devices, setDevices] = useState<SyncDevice[]>([]);
+  const [conflicts, setConflicts] = useState<SyncConflictRecord[]>([]);
+  const [backingUp, setBackingUp] = useState(false);
+  const [syncPassphrase, setSyncPassphrase] = useState('');
+
+  const loadSyncMeta = async () => {
+    try {
+      const [devs, cfs] = await Promise.all([
+        tauriApi.listSyncDevices(),
+        tauriApi.listSyncConflicts(),
+      ]);
+      setDevices(devs);
+      setConflicts(cfs);
+    } catch {
+      /* ignore when locked or preview */
+    }
+  };
 
   useEffect(() => {
     const loadSettings = async () => {
@@ -75,8 +93,16 @@ export const WebdavSyncCard: React.FC = () => {
     setTesting(true);
     setTestResult(null);
     try {
-      await tauriApi.testWebDavSync(config);
-      setTestResult({ success: true, msg: ui('WebDAV 服务器连接成功，鉴权通过！', 'WebDAV connection and authentication succeeded!') });
+      const caps = await tauriApi.probeWebDavCapabilities(config);
+      setCapabilities(caps);
+      setTestResult({
+        success: true,
+        msg: ui(
+          `WebDAV 能力探测通过（ETag=${caps.supports_etag ? '支持' : '无'}，If-Match=${caps.supports_if_match ? '支持' : '无'}）`,
+          `WebDAV capabilities probed (ETag=${caps.supports_etag ? 'yes' : 'no'}, If-Match=${caps.supports_if_match ? 'yes' : 'no'})`
+        ),
+      });
+      await loadSyncMeta();
     } catch (err: any) {
       setTestResult({
         success: false,
@@ -229,6 +255,19 @@ export const WebdavSyncCard: React.FC = () => {
               {ui('密码按服务器地址和账号分别保存；更换服务器或账号后请重新输入。', 'Passwords are stored per server and account. Re-enter after changing either.')}
             </p>
           </div>
+
+          <div className="flex flex-col gap-1 md:col-span-2">
+            <label className="text-xs font-medium text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" /> {ui('独立同步加密口令（可选，与 WebDAV 密码严格隔离）', 'Independent sync encryption passphrase (optional, strictly separate from WebDAV password)')}
+            </label>
+            <input
+              type="password"
+              value={syncPassphrase}
+              onChange={(e) => setSyncPassphrase(e.target.value)}
+              placeholder={ui('留空将使用系统安全存储中的独立 32 字节同步根密钥；跨机恢复建议填写独立口令', 'Leave blank to use OS-stored 32-byte independent sync key; set an independent passphrase for cross-machine restore')}
+              className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 font-mono text-slate-800 dark:text-slate-200 focus:outline-hidden focus:ring-1 focus:ring-emerald-500"
+            />
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 pt-2">
@@ -253,12 +292,41 @@ export const WebdavSyncCard: React.FC = () => {
 
           <button
             type="button"
+            onClick={async () => {
+              setBackingUp(true);
+              try {
+                const point = await tauriApi.uploadRemoteEncryptedBackup(
+                  config,
+                  syncPassphrase.trim() ? syncPassphrase.trim() : null,
+                  'Full Encrypted Vault Backup'
+                );
+                setTestResult({
+                  success: true,
+                  msg: ui(
+                    `完整加密保险库备份已上传并回读校验通过 (${point.backup_id}, ${point.ciphertext_bytes} B)`,
+                    `Full encrypted vault backup uploaded & read-back verified (${point.backup_id}, ${point.ciphertext_bytes} B)`
+                  ),
+                });
+              } catch (err: any) {
+                setTestResult({ success: false, msg: String(err) });
+              } finally {
+                setBackingUp(false);
+              }
+            }}
+            disabled={backingUp || !config.server_url}
+            className="px-3 py-1.5 text-xs font-medium rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 transition cursor-pointer"
+          >
+            {backingUp ? ui('加密打包上传与回读中...', 'Packaging, encrypting & verifying...') : ui('上传完整密文异地备份', 'Upload Full Encrypted Backup')}
+          </button>
+
+          <button
+            type="button"
             onClick={handleTriggerSync}
             disabled
             className="px-4 py-1.5 text-xs font-medium rounded-xl bg-blue-600 disabled:opacity-50 text-white transition flex items-center gap-1.5 shadow-xs ml-auto"
           >
             <FolderSync className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            <span>{ui('双向同步暂不可用', 'Two-way sync unavailable')}</span>
+            <span>{ui('双向同步（实验性，默认关闭）', 'Two-way sync (opt-in, off by default)')}</span>
           </button>
         </div>
 
@@ -273,6 +341,21 @@ export const WebdavSyncCard: React.FC = () => {
           >
             {testResult.success ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
             <span>{testResult.msg}</span>
+          </div>
+        )}
+
+        {capabilities && (
+          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
+            <div>
+              {ui('服务标识：', 'Server: ')}
+              <span className="font-mono">{capabilities.server_banner}</span> · DAV:{' '}
+              <span className="font-mono">{capabilities.dav_header || '1'}</span>
+            </div>
+            <div>
+              {ui('已配对活跃设备：', 'Active paired devices: ')}
+              {devices.filter((d) => d.active).length} · {ui('待处理冲突：', 'Open conflicts: ')}
+              {conflicts.filter((c) => !c.resolved_at).length}
+            </div>
           </div>
         )}
 

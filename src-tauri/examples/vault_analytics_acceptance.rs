@@ -96,7 +96,7 @@ fn main() -> Result<()> {
     for (sql, milliseconds) in statements {
         let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
         let count = explain.parameter_count();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let values = match count {
             0 => vec![],
             1 => vec![now - 30 * 86_400_000],

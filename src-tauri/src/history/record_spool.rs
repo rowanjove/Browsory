@@ -356,6 +356,7 @@ fn record_hash(hasher: &mut Sha256, record: &RawVisitRecord) {
 }
 
 impl RecordSpool {
+    #[cfg(test)]
     pub(crate) fn prepare(
         source_path: &Path,
         temp: &Path,
@@ -363,12 +364,23 @@ impl RecordSpool {
         since: i64,
         cancelled: CancelProbe,
     ) -> AppResult<Self> {
+        Self::prepare_dual(source_path, temp, is_firefox, since, 0, cancelled)
+    }
+
+    pub(crate) fn prepare_dual(
+        source_path: &Path,
+        temp: &Path,
+        is_firefox: bool,
+        since: i64,
+        prev_last_visit_id: i64,
+        cancelled: CancelProbe,
+    ) -> AppResult<Self> {
         Self::prepare_with_schema(
             source_path,
             temp,
             Some(is_firefox),
             since,
-            0,
+            prev_last_visit_id,
             cancelled,
             MAX_SPOOL_BYTES,
             Duration::from_secs(300),
@@ -434,8 +446,9 @@ impl RecordSpool {
             None => super::snapshot::detect_history_schema_from_conn(&source)?,
         };
         let mut effective_since = since;
+        let mut effective_prev_id = prev_last_visit_id;
         let mut cursor_regressed = false;
-        if effective_since > 0 && prev_last_visit_id > 0 {
+        if prev_last_visit_id > 0 {
             let max_id_sql = if is_firefox {
                 "SELECT COALESCE(MAX(id), 0) FROM moz_historyvisits"
             } else {
@@ -449,6 +462,7 @@ impl RecordSpool {
                         "Large source visit ID regressed; switching spool to safe rescan and cursor reset"
                     );
                     effective_since = 0;
+                    effective_prev_id = 0;
                     cursor_regressed = true;
                 }
             }
@@ -527,16 +541,18 @@ impl RecordSpool {
                 Ok(())
             };
             if is_firefox {
-                crate::browser::firefox::for_each_firefox_record(
+                crate::browser::firefox::for_each_firefox_record_dual(
                     &source,
                     effective_since,
+                    effective_prev_id,
                     false,
                     &mut consume,
                 )?;
             } else {
-                super::parser::for_each_chromium_record(
+                super::parser::for_each_chromium_record_dual(
                     &source,
                     effective_since,
+                    effective_prev_id,
                     false,
                     &mut consume,
                 )?;
@@ -807,6 +823,75 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(app.join(WORK)).unwrap().count(), 0);
         drop(writer);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn spool_dual_cursor_collects_72h_late_high_id_visit_without_duplicates() {
+        for is_firefox in [false, true] {
+            let root =
+                std::env::temp_dir().join(format!("browsory_spool_dual_{}", uuid::Uuid::new_v4()));
+            let app = root.join("app");
+            fs::create_dir_all(&app).unwrap();
+            let (source, writer) = source_fixture(&root.join("browser"), is_firefox);
+            let t_now = 1_700_000_000_000i64;
+            let t_late = t_now - 72 * 60 * 60 * 1000;
+            if is_firefox {
+                writer.execute("DELETE FROM moz_historyvisits", []).unwrap();
+                writer
+                    .execute(
+                        "INSERT INTO moz_historyvisits VALUES(10, 1, ?1, 0, 1)",
+                        [t_now * 1000],
+                    )
+                    .unwrap();
+                writer
+                    .execute(
+                        "INSERT INTO moz_historyvisits VALUES(11, 1, ?1, 0, 1)",
+                        [t_late * 1000],
+                    )
+                    .unwrap();
+            } else {
+                writer.execute("DELETE FROM visits", []).unwrap();
+                writer
+                    .execute(
+                        "INSERT INTO visits VALUES(10, 1, ?1, 0, 1, 0)",
+                        [super::super::parser::unix_millis_to_webkit_micros(t_now)],
+                    )
+                    .unwrap();
+                writer
+                    .execute(
+                        "INSERT INTO visits VALUES(11, 1, ?1, 0, 1, 0)",
+                        [super::super::parser::unix_millis_to_webkit_micros(t_late)],
+                    )
+                    .unwrap();
+            }
+            drop(writer);
+
+            // Simulate second sync with prev_last_visit_id = 10 and since = t_now - 48h.
+            let since_48h = t_now - 48 * 60 * 60 * 1000;
+            let spool = RecordSpool::prepare_auto_with_cursor_check(
+                &source,
+                &app.join("temp"),
+                since_48h,
+                10,
+                Arc::new(|| false),
+            )
+            .unwrap();
+            let mut ids = Vec::new();
+            spool
+                .for_each(|rec| {
+                    ids.push(rec.source_visit_id);
+                    Ok(())
+                })
+                .unwrap();
+            ids.sort_unstable();
+            assert_eq!(
+                ids,
+                vec![10, 11],
+                "both overlap and 72h-late high-ID must appear once"
+            );
+            drop(spool);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

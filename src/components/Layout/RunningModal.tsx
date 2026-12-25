@@ -3,13 +3,16 @@ import { AlertCircle, Loader2 } from 'lucide-react';
 import { useAppStore } from '../../stores/useAppStore';
 import { tauriApi } from '../../services/tauri';
 import { useHistoryStore } from '../../stores/useHistoryStore';
+import { describeSyncResults } from '../../services/syncFeedback';
+import { useManualSync } from '../../hooks/useManualSync';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 
 export const RunningModal: React.FC = () => {
   const { runningModal, closeRunningModal, showToast, t } = useAppStore();
-  const { fetchHistory } = useHistoryStore();
-  const [loadingAction, setLoadingAction] = useState<'try' | 'close' | null>(null);
-  const dialogRef = useDialogFocus<HTMLDivElement>({ isOpen: runningModal.isOpen, onClose: closeRunningModal });
+  const fetchHistory = useHistoryStore(state => state.fetchHistory);
+  const { isSyncing, syncAll } = useManualSync(runningModal.isOpen);
+  const [loadingAction, setLoadingAction] = useState<'try' | null>(null);
+  const dialogRef = useDialogFocus<HTMLDivElement>({ isOpen: runningModal.isOpen, onClose: loadingAction ? undefined : closeRunningModal });
 
   if (!runningModal.isOpen) return null;
 
@@ -18,45 +21,17 @@ export const RunningModal: React.FC = () => {
     try {
       if (runningModal.sourceId) {
         const res = await tauriApi.syncSource(runningModal.sourceId);
-        showToast(t('sources.syncSuccess', { inserted: res.inserted_count, duplicate: res.duplicate_count }), 'success');
+        const feedback = describeSyncResults([res], useAppStore.getState().language);
+        showToast(feedback.message, feedback.type);
+        if (feedback.allFailed) return;
+        if (feedback.inserted > 0) void fetchHistory(true);
       } else {
-        const results = await tauriApi.syncAll();
-        const inserted = results.reduce((acc, r) => acc + r.inserted_count, 0);
-        const duplicate = results.reduce((acc, r) => acc + r.duplicate_count, 0);
-        showToast(t('sources.syncSuccess', { inserted, duplicate }), 'success');
+        const feedback = await syncAll();
+        if (!feedback || feedback.allFailed) return;
       }
       closeRunningModal();
-      fetchHistory(true);
     } catch (err: any) {
       showToast(err?.message || t('dialogs.syncReadFailed'), 'error');
-    } finally {
-      setLoadingAction(null);
-    }
-  };
-
-  const handleCloseAndSync = async () => {
-    setLoadingAction('close');
-    try {
-      // 1. Terminate browser gracefully
-      await tauriApi.killBrowser(runningModal.browser, false);
-      // Wait 1.5s for process cleanup
-      await new Promise((r) => setTimeout(r, 1500));
-
-      // 2. Perform sync
-      if (runningModal.sourceId) {
-        const res = await tauriApi.syncSource(runningModal.sourceId);
-        showToast(t('sources.syncSuccess', { inserted: res.inserted_count, duplicate: res.duplicate_count }), 'success');
-      } else {
-        const results = await tauriApi.syncAll();
-        const inserted = results.reduce((acc, r) => acc + r.inserted_count, 0);
-        const duplicate = results.reduce((acc, r) => acc + r.duplicate_count, 0);
-        showToast(t('sources.syncSuccess', { inserted, duplicate }), 'success');
-      }
-      closeRunningModal();
-      fetchHistory(true);
-    } catch (err: any) {
-      // If graceful failed, prompt force kill
-      showToast(t('dialogs.syncFailed'), 'error');
     } finally {
       setLoadingAction(null);
     }
@@ -92,19 +67,11 @@ export const RunningModal: React.FC = () => {
           </button>
           <button
             onClick={handleTrySync}
-            disabled={loadingAction !== null}
-            className="px-3 py-1.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-300 dark:hover:bg-slate-600 transition flex items-center gap-1.5"
+            disabled={loadingAction !== null || isSyncing}
+            className="px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 transition flex items-center gap-1.5"
           >
             {loadingAction === 'try' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             {t('processModal.trySync')}
-          </button>
-          <button
-            onClick={handleCloseAndSync}
-            disabled={loadingAction !== null}
-            className="px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 transition flex items-center gap-1.5"
-          >
-            {loadingAction === 'close' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            {t('processModal.closeAndSync')}
           </button>
         </div>
       </div>

@@ -1,0 +1,50 @@
+name: Check Windows dependencies and generate SBOMs
+description: Audit the locked Windows and frontend dependency sets and record build inputs
+runs:
+  using: composite
+  steps:
+    - name: Install dependency audit tools
+      shell: pwsh
+      run: |
+        cargo install cargo-audit --version 0.22.2 --locked
+        if ($LASTEXITCODE -ne 0) { throw 'cargo-audit installation failed' }
+        cargo install cargo-cyclonedx --version 0.5.10 --locked
+        if ($LASTEXITCODE -ne 0) { throw 'cargo-cyclonedx installation failed' }
+
+    - name: Record advisory scans and generate CycloneDX inventories
+      shell: pwsh
+      run: |
+        $report = Join-Path $env:RUNNER_TEMP 'browsory-dependencies'
+        New-Item -ItemType Directory -Path $report | Out-Null
+
+        pnpm audit --audit-level high --json | Set-Content -Encoding utf8NoBOM (Join-Path $report 'pnpm-audit.json')
+        $frontendAudit = $LASTEXITCODE
+        pnpm sbom --sbom-format cyclonedx --sbom-spec-version 1.6 --sbom-type application --lockfile-only --prod --out (Join-Path $report 'frontend.cdx.json')
+        if ($LASTEXITCODE -ne 0) { throw 'Frontend SBOM generation failed' }
+
+        Push-Location src-tauri
+        try {
+          $lockedHash = (Get-FileHash -LiteralPath Cargo.lock).Hash
+          cargo audit --target-arch x86_64 --target-os windows --deny yanked --json | Set-Content -Encoding utf8NoBOM (Join-Path $report 'rust-audit.json')
+          $rustAudit = $LASTEXITCODE
+          ../scripts/verify-windows-dependencies.ps1 -AuditJson (Join-Path $report 'rust-audit.json') -OutputJson (Join-Path $report 'windows-dependencies.json')
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Locked Windows dependency resolution failed' }
+          cargo cyclonedx --format json --spec-version 1.6 --target x86_64-pc-windows-msvc --describe crate
+          if ($LASTEXITCODE -ne 0) { throw 'Rust SBOM generation failed' }
+          if ((Get-FileHash -LiteralPath Cargo.lock).Hash -ne $lockedHash) { throw 'SBOM generation changed Cargo.lock' }
+          Move-Item -LiteralPath browsory.cdx.json -Destination (Join-Path $report 'rust.cdx.json')
+
+          ../scripts/verify-openssl-paths.ps1
+          $cryptoInputs = @('openssl/lib/libcrypto.lib', 'openssl/lib/libssl.lib', 'openssl/include/openssl/opensslv.h', 'openssl/provenance.json')
+          $cryptoInputs | ForEach-Object {
+            @{ path = $_; sha256 = (Get-FileHash -LiteralPath $_).Hash.ToLowerInvariant() }
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $report 'static-openssl-inputs.json')
+        }
+        finally {
+          Pop-Location
+        }
+
+        if ($frontendAudit -ne 0 -or $rustAudit -ne 0) {
+          throw "Dependency audit failed (pnpm=$frontendAudit, cargo-audit=$rustAudit)"
+        }

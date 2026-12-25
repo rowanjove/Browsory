@@ -1,3 +1,4 @@
+pub mod agent_bridge;
 pub mod ai;
 pub mod archive;
 pub mod auto_sync;
@@ -10,6 +11,7 @@ pub mod export;
 pub mod history;
 pub mod logging;
 pub mod process;
+pub mod search;
 pub mod security;
 pub mod sync;
 pub mod tray;
@@ -30,27 +32,43 @@ use commands::auto_sync::{
     update_auto_sync_config,
 };
 use commands::browser::{
-    check_browser_running, import_history_batch, import_history_file, kill_browser,
-    open_path_in_folder, scan_browsers, toggle_source_enabled,
+    bind_discovered_source, check_browser_running, import_discovered_history, import_history_batch,
+    import_history_file, list_bound_sources, open_external_http_url, open_path_in_folder,
+    scan_browsers, set_source_consent, toggle_source_enabled,
 };
-use commands::diagnostics::{export_diagnostics_bundle, get_diagnostics_info};
+use commands::diagnostics::{
+    export_diagnostics_bundle, get_diagnostics_info, preview_diagnostics_bundle,
+};
+use commands::g5::{
+    ask_grounded_qa, create_mcp_grant, execute_mcp_tool_call, generate_topic_suggestions,
+    get_semantic_index_status, index_embeddings_v2_batch, list_mcp_grants, list_topic_suggestions,
+    preview_ai_outbound, purge_stale_semantic_vectors, respond_topic_suggestion, revoke_mcp_grant,
+    semantic_search_v2,
+};
+use commands::g6::{
+    list_remote_encrypted_backups, list_sync_conflicts_cmd, list_sync_devices_cmd,
+    pair_sync_device, probe_webdav_capabilities, resolve_sync_conflict,
+    restore_remote_encrypted_backup, revoke_sync_device, set_source_sync_authorization,
+    upload_remote_encrypted_backup,
+};
 use commands::history::{
-    add_tag_to_url, ask_web_memory, check_link_health, create_smart_collection,
+    add_tag_to_url, ask_web_memory, check_link_health, commit_forget, create_smart_collection,
     delete_smart_collection, delete_visits, export_history, get_analytics, get_domain_detail,
     get_domain_dynamics, get_history_page, get_link_health, get_on_this_day, get_research_sessions,
     get_resume_suggestion, get_visit_detail, get_website_ranking, import_takeout_file,
-    list_smart_collections, list_tags, remove_tag_from_url, toggle_favorite,
+    list_history_filter_sources, list_smart_collections, list_tags, preview_forget,
+    remove_tag_from_url, search_v2, toggle_favorite,
 };
 use commands::security::{
     add_privacy_rule, change_vault_password, check_database_integrity, confirm_vault_recovery_key,
     create_database_backup, create_vault, delete_backup, delete_privacy_rule, disable_pin,
-    export_database_backup, get_plaintext_residue, get_security_state, get_vault_status,
-    list_backups, list_privacy_rules, lock_vault, migrate_legacy_database,
+    export_database_backup, get_backup_health_status, get_plaintext_residue, get_security_state,
+    get_vault_status, list_backups, list_privacy_rules, lock_vault, migrate_legacy_database,
     regenerate_passive_vault_recovery_key, regenerate_vault_recovery_key,
     reset_pin_with_recovery_key, restore_database_backup, restore_database_backup_file,
     resume_passive_vault, retire_legacy_plaintext_backup, set_or_change_pin, toggle_privacy_rule,
     unlock_vault, unlock_vault_with_recovery_key, update_security_options, vacuum_database,
-    verify_pin, verify_recovery_key,
+    verify_backup_copy, verify_pin, verify_recovery_key,
 };
 use commands::settings::{
     call_ai_completion, check_for_updates, get_app_info, get_setting, quit_application,
@@ -58,9 +76,42 @@ use commands::settings::{
 };
 use commands::storage::{clean_storage_cache, get_storage_breakdown};
 use commands::sync::{
-    execute_webdav_sync, get_recent_import_jobs, sync_all, sync_source, test_webdav_sync,
+    execute_webdav_sync, get_recent_import_jobs, get_source_health_report, reconcile_source,
+    sync_all, sync_source, test_webdav_sync,
+};
+use commands::workspace::{
+    add_workspace_item, create_workspace, delete_document_version, delete_workspace,
+    diff_document_versions, export_workspace_bundle, get_document_version, list_document_versions,
+    list_extension_clients, list_workspace_items, list_workspaces, merge_workspaces,
+    pair_extension_client, revoke_extension_client, save_document_version, split_workspace,
 };
 use database::init_database;
+
+/// Revokes the active vault session immediately without blocking native UI callbacks,
+/// drains and locks the SQLCipher database (including WAL checkpoint and master-key zeroize)
+/// on a worker thread, and then terminates the process.
+pub(crate) fn graceful_quit(app: tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri::Manager;
+
+    static QUITTING: AtomicBool = AtomicBool::new(false);
+    if QUITTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    if let Some(state) = app.try_state::<database::DbState>() {
+        let vault = state.vault.clone();
+        vault.revoke_active_session();
+        std::thread::spawn(move || {
+            if let Err(err) = vault.lock() {
+                tracing::warn!("Vault lock during graceful quit reported error: {}", err);
+            }
+            app.exit(0);
+        });
+    } else {
+        app.exit(0);
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -133,10 +184,15 @@ pub fn run() {
     });
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri::Manager;
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(error) = window.set_decorations(false) {
+                    tracing::warn!("Keeping native window decorations: {error}");
+                }
+            }
             history::watcher::set_app_events(app.handle().clone());
             match security::power::install(app.handle().clone()) {
                 Ok(subscription) => {
@@ -173,7 +229,7 @@ pub fn run() {
                         let _ = window.hide();
                     }
                     "quit" => {
-                        window.app_handle().exit(0);
+                        graceful_quit(window.app_handle().clone());
                     }
                     _ => {
                         let _ = window.emit("browsory://close-requested", ());
@@ -184,17 +240,43 @@ pub fn run() {
         .manage(db_state)
         .invoke_handler(tauri::generate_handler![
             scan_browsers,
+            list_bound_sources,
+            bind_discovered_source,
+            set_source_consent,
+            import_discovered_history,
             check_browser_running,
-            kill_browser,
             toggle_source_enabled,
+            open_external_http_url,
             open_path_in_folder,
             import_history_file,
             import_history_batch,
             sync_source,
             sync_all,
+            get_source_health_report,
+            reconcile_source,
+            save_document_version,
+            list_document_versions,
+            get_document_version,
+            diff_document_versions,
+            delete_document_version,
+            list_workspaces,
+            create_workspace,
+            delete_workspace,
+            add_workspace_item,
+            list_workspace_items,
+            merge_workspaces,
+            split_workspace,
+            export_workspace_bundle,
+            pair_extension_client,
+            list_extension_clients,
+            revoke_extension_client,
             get_history_page,
+            search_v2,
+            list_history_filter_sources,
             get_visit_detail,
             delete_visits,
+            preview_forget,
+            commit_forget,
             get_analytics,
             export_history,
             get_app_info,
@@ -232,6 +314,8 @@ pub fn run() {
             restore_database_backup,
             restore_database_backup_file,
             export_database_backup,
+            verify_backup_copy,
+            get_backup_health_status,
             verify_recovery_key,
             reset_pin_with_recovery_key,
             check_database_integrity,
@@ -258,11 +342,25 @@ pub fn run() {
             get_interest_evolution,
             get_all_topics,
             generate_ai_period_comparison,
+            generate_topic_suggestions,
+            list_topic_suggestions,
+            respond_topic_suggestion,
+            preview_ai_outbound,
+            ask_grounded_qa,
+            get_semantic_index_status,
+            index_embeddings_v2_batch,
+            purge_stale_semantic_vectors,
+            semantic_search_v2,
+            create_mcp_grant,
+            list_mcp_grants,
+            revoke_mcp_grant,
+            execute_mcp_tool_call,
             import_takeout_file,
             check_link_health,
             get_link_health,
             test_embedding_connection,
             get_diagnostics_info,
+            preview_diagnostics_bundle,
             export_diagnostics_bundle,
             get_storage_breakdown,
             clean_storage_cache,
@@ -279,6 +377,16 @@ pub fn run() {
             cancel_background_job,
             test_webdav_sync,
             execute_webdav_sync,
+            probe_webdav_capabilities,
+            upload_remote_encrypted_backup,
+            list_remote_encrypted_backups,
+            restore_remote_encrypted_backup,
+            list_sync_devices_cmd,
+            pair_sync_device,
+            revoke_sync_device,
+            list_sync_conflicts_cmd,
+            resolve_sync_conflict,
+            set_source_sync_authorization,
             get_auto_sync_status,
             update_auto_sync_config,
             run_auto_sync_now,

@@ -1,3 +1,4 @@
+import { openWebPage } from '../../services/openWebPage';
 import React from 'react';
 import {
   X,
@@ -13,7 +14,6 @@ import {
 } from 'lucide-react';
 import { AppLogo } from '../Common/AppLogo';
 import { useAppStore } from '../../stores/useAppStore';
-import { tauriApi } from '../../services/tauri';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 
 export const ChangelogModal: React.FC = () => {
@@ -133,7 +133,7 @@ export const ChangelogModal: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => tauriApi.openExternalUrl('https://github.com/rowanjove/Browsory')}
+              onClick={() => openWebPage('https://github.com/rowanjove/Browsory')}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition cursor-pointer text-xs font-medium"
             >
               <Github className="w-3.5 h-3.5" />

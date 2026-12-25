@@ -38,10 +38,18 @@ pub fn read_chromium_history_snapshot(
     conn: &Connection,
     since_unix_ms: i64,
 ) -> AppResult<Vec<RawVisitRecord>> {
+    read_chromium_history_snapshot_dual(conn, since_unix_ms, 0)
+}
+
+pub fn read_chromium_history_snapshot_dual(
+    conn: &Connection,
+    since_unix_ms: i64,
+    prev_last_visit_id: i64,
+) -> AppResult<Vec<RawVisitRecord>> {
     let mut records = Vec::new();
     let mut bytes = 0usize;
     // A SQL sorter could expand repeated titles before the Vec budget applies.
-    for_each_chromium_record(conn, since_unix_ms, false, |record| {
+    for_each_chromium_record_dual(conn, since_unix_ms, prev_last_visit_id, false, |record| {
         push_buffered_record(&mut records, &mut bytes, record)
     })?;
     info!(
@@ -123,9 +131,10 @@ pub(crate) fn limited_text(
     row.get(index)
 }
 
-pub(crate) fn for_each_chromium_record<F>(
+pub(crate) fn for_each_chromium_record_dual<F>(
     conn: &Connection,
     since_unix_ms: i64,
+    prev_last_visit_id: i64,
     ordered: bool,
     mut consume: F,
 ) -> AppResult<()>
@@ -133,19 +142,17 @@ where
     F: FnMut(RawVisitRecord) -> AppResult<()>,
 {
     let since = unix_millis_to_webkit_micros(since_unix_ms);
-    debug!("Reading history since unix_ms: {}", since_unix_ms);
+    debug!(
+        "Reading Chromium history since unix_ms={} or id>{}",
+        since_unix_ms, prev_last_visit_id
+    );
     // The spool scan does not sort, avoiding an unbounded in-memory sorter.
     let order = if ordered {
-        " ORDER BY v.visit_time ASC"
+        " ORDER BY visit_time ASC"
     } else {
         ""
     };
-    let sql = format!("SELECT v.id, v.visit_time, COALESCE(v.from_visit,0), COALESCE(v.transition,0),
-        COALESCE(v.visit_duration,0),COALESCE(u.url,''),COALESCE(u.title,'') FROM visits v JOIN urls u ON v.url=u.id
-        WHERE v.visit_time>=?1{order}");
-    let mut statement = conn.prepare(&sql)?;
-    let mut rows = statement.query(params![since])?;
-    while let Some(row) = rows.next()? {
+    let mut map_and_consume = |row: &rusqlite::Row<'_>| -> AppResult<()> {
         consume(RawVisitRecord {
             source_visit_id: row.get(0)?,
             visit_time_unix_ms: webkit_micros_to_unix_millis(row.get(1)?),
@@ -154,9 +161,88 @@ where
             visit_duration: row.get(4)?,
             url: limited_text(row, 5, 64 * 1024)?,
             title: limited_text(row, 6, 256 * 1024)?,
-        })?;
+        })
+    };
+
+    if since_unix_ms <= 0 {
+        let sql = format!(
+            "SELECT v.id, v.visit_time, COALESCE(v.from_visit,0), COALESCE(v.transition,0),
+                COALESCE(v.visit_duration,0), COALESCE(u.url,''), COALESCE(u.title,'')
+             FROM visits v JOIN urls u ON v.url=u.id{order}"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            map_and_consume(row)?;
+        }
+    } else if prev_last_visit_id > 0 {
+        // Two strictly disjoint branches (v.id > prev_id vs v.id <= prev_id AND visit_time >= since)
+        // capture late-arriving high-ID visits without intersection duplicates or in-memory ID sets.
+        let sql = format!(
+            "SELECT v.id, v.visit_time, COALESCE(v.from_visit,0), COALESCE(v.transition,0),
+                COALESCE(v.visit_duration,0), COALESCE(u.url,''), COALESCE(u.title,'')
+             FROM visits v JOIN urls u ON v.url=u.id
+             WHERE v.id > ?1
+             UNION ALL
+             SELECT v.id, v.visit_time, COALESCE(v.from_visit,0), COALESCE(v.transition,0),
+                COALESCE(v.visit_duration,0), COALESCE(u.url,''), COALESCE(u.title,'')
+             FROM visits v JOIN urls u ON v.url=u.id
+             WHERE v.visit_time >= ?2 AND v.id <= ?1{order}"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mut rows = statement.query(params![prev_last_visit_id, since])?;
+        while let Some(row) = rows.next()? {
+            map_and_consume(row)?;
+        }
+    } else {
+        let sql = format!(
+            "SELECT v.id, v.visit_time, COALESCE(v.from_visit,0), COALESCE(v.transition,0),
+                COALESCE(v.visit_duration,0), COALESCE(u.url,''), COALESCE(u.title,'')
+             FROM visits v JOIN urls u ON v.url=u.id
+             WHERE v.visit_time >= ?1{order}"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mut rows = statement.query(params![since])?;
+        while let Some(row) = rows.next()? {
+            map_and_consume(row)?;
+        }
     }
     Ok(())
+}
+
+/// Reads an explicit half-open ID segment `(min_id_exclusive, max_id_inclusive]` from Chromium `visits`
+/// regardless of timestamp, enabling low-ID backfill reconciliation (T21).
+pub fn read_chromium_id_segment(
+    conn: &Connection,
+    min_id_exclusive: i64,
+    max_id_inclusive: i64,
+) -> AppResult<Vec<RawVisitRecord>> {
+    let mut records = Vec::new();
+    let mut bytes = 0usize;
+    let mut stmt = conn.prepare(
+        "SELECT v.id, v.visit_time, COALESCE(v.from_visit,0), COALESCE(v.transition,0),
+                COALESCE(v.visit_duration,0), COALESCE(u.url,''), COALESCE(u.title,'')
+         FROM visits v JOIN urls u ON v.url = u.id
+         WHERE v.id > ?1 AND v.id <= ?2
+         ORDER BY v.id ASC",
+    )?;
+    let mut rows = stmt.query(params![min_id_exclusive, max_id_inclusive])?;
+    while let Some(row) = rows.next()? {
+        push_buffered_record(
+            &mut records,
+            &mut bytes,
+            RawVisitRecord {
+                source_visit_id: row.get(0)?,
+                visit_time_unix_ms: webkit_micros_to_unix_millis(row.get(1)?),
+                from_visit: row.get(2)?,
+                transition: row.get(3)?,
+                visit_duration: row.get(4)?,
+                url: limited_text(row, 5, 64 * 1024)?,
+                title: limited_text(row, 6, 256 * 1024)?,
+            },
+        )?;
+    }
+    Ok(records)
 }
 
 #[cfg(test)]

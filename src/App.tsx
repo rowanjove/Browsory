@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { Sidebar } from './components/Layout/Sidebar';
+import { WindowBar } from './components/Layout/WindowBar';
 const RecallHomePage = React.lazy(() => import('./pages/Home/RecallHomePage').then((module) => ({ default: module.RecallHomePage })));
 const HistoryPage = React.lazy(() => import('./pages/History/HistoryPage').then((module) => ({ default: module.HistoryPage })));
+const WorkspacePage = React.lazy(() => import('./pages/Workspace/WorkspacePage').then((module) => ({ default: module.WorkspacePage })));
 const AnalyticsPage = React.lazy(() => import('./pages/Analytics/AnalyticsPage').then((module) => ({ default: module.AnalyticsPage })));
 const SourcesPage = React.lazy(() => import('./pages/Sources/SourcesPage').then((module) => ({ default: module.SourcesPage })));
 const AIPage = React.lazy(() => import('./pages/AI/AIPage').then((module) => ({ default: module.AIPage })));
@@ -37,7 +39,7 @@ export const App: React.FC = () => {
   } = security;
 
   const [isQuickSearchOpen, setIsQuickSearchOpen] = useState(false);
-  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(() => !localStorage.getItem('browsory_onboarded_v1'));
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const lastActivityRef = useRef<number>(Date.now());
   const refreshedAfterUnlockRef = useRef(false);
@@ -72,14 +74,8 @@ export const App: React.FC = () => {
     const savedTheme = localStorage.getItem('app_theme');
     setTheme(savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system' ? savedTheme : 'system');
     const savedLang = localStorage.getItem('app_language');
-    if (savedLang) {
-      setLanguage(savedLang as any);
-    }
-
-    // Check first launch onboarding
-    const hasOnboarded = localStorage.getItem('browsory_onboarded_v1');
-    if (!hasOnboarded) {
-      setShowOnboarding(true);
+    if (savedLang === 'zh-CN' || savedLang === 'en-US') {
+      setLanguage(savedLang);
     }
 
     // 2. Initialize security & check lock status
@@ -151,16 +147,14 @@ export const App: React.FC = () => {
           );
           appStore.setCurrentTab('privacy');
         }
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      } else if (
+        ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') ||
+        (e.ctrlKey && e.shiftKey && (e.code === 'Space' || e.key === ' '))
+      ) {
         e.preventDefault();
-        if (!isLocked) {
-          setIsQuickSearchOpen((prev) => !prev);
-        }
-      } else if (e.ctrlKey && e.shiftKey && (e.code === 'Space' || e.key === ' ')) {
-        e.preventDefault();
-        if (!isLocked) {
-          setIsQuickSearchOpen((prev) => !prev);
-        }
+        if (isLocked || e.isComposing) return;
+        if (document.querySelector('[role="dialog"][aria-modal="true"]:not([aria-labelledby="quick-search-title"])')) return;
+        setIsQuickSearchOpen(prev => !prev);
       }
     };
 
@@ -176,7 +170,7 @@ export const App: React.FC = () => {
   // 6. Listen to Tauri Tray & Window events
   useEffect(() => {
     const handleOpenQuickSearch = () => {
-      if (!isLocked) {
+      if (!isLocked && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
         setIsQuickSearchOpen(true);
       }
     };
@@ -234,8 +228,9 @@ export const App: React.FC = () => {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
-      <Sidebar />
-      <main className="flex-1 flex flex-col h-full overflow-hidden relative">
+      {!isLocked && !showOnboarding && <Sidebar />}
+      <main className="min-w-0 flex-1 flex flex-col h-full overflow-hidden relative">
+        <WindowBar standalone={isLocked || showOnboarding} />
         {/*
           Security Policy:
           When locked, sensitive components (History, Analytics, AI, Sources, Settings)
@@ -247,10 +242,11 @@ export const App: React.FC = () => {
               {language === 'en-US' ? 'Browsory data is safely locked' : 'Browsory 数据已安全锁定'}
             </div>
           </div>
-        ) : (
+        ) : showOnboarding ? null : (
           <React.Suspense fallback={<div role="status" className="flex-1 flex items-center justify-center text-sm text-slate-500">{t('history.loading')}</div>}>
             {currentTab === 'home' && <RecallHomePage />}
             {currentTab === 'history' && <HistoryPage />}
+            {currentTab === 'workspace' && <WorkspacePage />}
             {currentTab === 'analytics' && <AnalyticsPage />}
             {currentTab === 'sources' && <SourcesPage />}
             {currentTab === 'ai' && <AIPage />}
@@ -264,14 +260,16 @@ export const App: React.FC = () => {
       {isLocked && isInitialized && <LockScreen />}
 
       {/* Global Modals & Notifications */}
-      <OnboardingWizard
-        isOpen={showOnboarding && !isLocked}
+      {/* Mount archive views only after the wizard's one-time import has settled. */}
+      {!isLocked && showOnboarding && <OnboardingWizard
+        isOpen
         onComplete={() => setShowOnboarding(false)}
-      />
+      />}
       {!isLocked && <QuickSearchModal
         isOpen={isQuickSearchOpen && !isLocked}
         onClose={() => setIsQuickSearchOpen(false)}
-        onOpenInApp={(item) => {
+        onOpenInApp={(item, query) => {
+          useHistoryStore.getState().searchArchive(query);
           setCurrentTab('history');
           useHistoryStore.getState().openDetail(item.id);
         }}

@@ -8,8 +8,7 @@ import {
   AlertCircle,
   FolderOpen,
   Languages,
-  Sun,
-  Moon,
+  Palette,
   Settings as SettingsIcon,
   FolderTree,
 } from 'lucide-react';
@@ -34,15 +33,20 @@ export const SettingsPage: React.FC = () => {
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [closeBehavior, setCloseBehavior] = useState<'ask' | 'tray' | 'quit'>('ask');
 
-  const isCurrentDark =
-    theme === 'dark' ||
-    (theme === 'system' &&
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-color-scheme: dark)').matches);
-
-  const toggleTheme = () => {
-    setTheme(isCurrentDark ? 'light' : 'dark');
+  const jumpToSection = (id: string) => {
+    const heading = document.getElementById('settings-' + id);
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView({ block: 'start' });
   };
+  const sections = [
+    ['autoSync', ui('自动归档', 'Auto sync')],
+    ['ai', ui('模型接口', 'AI models')],
+    ['embedding', ui('语义检索', 'Embeddings')],
+    ['webdav', 'WebDAV'],
+    ['storage', ui('本地存储', 'Storage')],
+    ['diagnostics', ui('诊断', 'Diagnostics')],
+    ['about', ui('关于', 'About')],
+  ];
 
   const [isAiExpanded, setIsAiExpanded] = useState(false);
   const [providerType, setProviderType] = useState<'cloud' | 'local'>('cloud');
@@ -299,7 +303,7 @@ export const SettingsPage: React.FC = () => {
   return (
     <div className="flex flex-col h-full bg-slate-50 dark:bg-slate-950 overflow-y-auto select-none">
       {/* Compact Desktop Header */}
-      <div className="px-6 py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
+      <div className="px-6 py-4 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
         <div className="max-w-6xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-xl bg-blue-600/10 text-blue-600 dark:text-blue-400 border border-blue-600/20">
@@ -310,9 +314,6 @@ export const SettingsPage: React.FC = () => {
                 <h1 className="text-base font-bold text-slate-900 dark:text-slate-100">
                   {t('settings.title')}
                 </h1>
-                <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-blue-100 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300 border border-blue-300 dark:border-blue-800">
-                  {t('settings.systemLabel')}
-                </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {t('settings.subtitle')}
@@ -321,20 +322,15 @@ export const SettingsPage: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Theme toggle */}
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700/80 text-slate-700 dark:text-slate-200 text-xs font-medium transition shadow-xs cursor-pointer"
-              title={isCurrentDark ? t('settings.themeLight') : t('settings.themeDark')}
-            >
-              {isCurrentDark ? (
-                <Sun className="w-3.5 h-3.5 text-amber-500" />
-              ) : (
-                <Moon className="w-3.5 h-3.5 text-slate-600" />
-              )}
-              <span>{isCurrentDark ? t('settings.themeLight') : t('settings.themeDark')}</span>
-            </button>
+            <label className="flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-1.5 text-xs dark:border-slate-700">
+              <Palette size={15} className="text-blue-600 dark:text-blue-400" />
+              <select aria-label={t('settings.theme')} value={theme} className="bg-white dark:bg-slate-900"
+                onChange={event => setTheme(event.target.value as typeof theme)}>
+                <option value="system">{t('settings.themeSystem')}</option>
+                <option value="light">{t('settings.themeLight')}</option>
+                <option value="dark">{t('settings.themeDark')}</option>
+              </select>
+            </label>
 
             {/* Language toggle */}
             <button
@@ -350,11 +346,29 @@ export const SettingsPage: React.FC = () => {
         </div>
       </div>
 
+      <nav aria-label={ui('设置分区', 'Settings sections')}
+        className="sticky top-0 z-10 shrink-0 border-b border-slate-200 bg-white px-5 dark:border-slate-800 dark:bg-slate-900">
+        <select aria-label={ui('跳转到设置分区', 'Jump to settings section')} value=""
+          className="my-2 w-full rounded-lg border border-slate-200 bg-white p-2 text-sm dark:border-slate-700 dark:bg-slate-900 md:hidden"
+          onChange={event => jumpToSection(event.target.value)}>
+          <option value="" disabled>{ui('跳转到设置分区', 'Jump to settings section')}</option>
+          {sections.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+        </select>
+        <div className="mx-auto hidden md:flex max-w-6xl items-center gap-1 overflow-x-auto py-2">
+          {sections.map(([id, label]) => (
+            <button key={id} type="button" className="shrink-0 rounded-lg px-3 py-2 text-[13px] font-medium text-slate-600 hover:bg-blue-50 hover:text-blue-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-blue-300"
+              onClick={() => jumpToSection(id)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </nav>
+
       {/* Main Content Area */}
-      <div className="max-w-6xl mx-auto w-full p-6 space-y-6">
+      <div className="max-w-6xl mx-auto w-full shrink-0 p-6 space-y-6">
         {/* 0. Auto History Sync Configuration */}
         <div className="space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h2 id="settings-autoSync" tabIndex={-1} className="archive-heading scroll-mt-16">
             {t('settings.autoSyncSection')}
           </h2>
           <AutoSyncSettingsCard />
@@ -362,7 +376,7 @@ export const SettingsPage: React.FC = () => {
 
         {/* 1. AI API Configuration */}
         <div className="space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h2 id="settings-ai" tabIndex={-1} className="archive-heading scroll-mt-16">
             {t('settings.aiSection')}
           </h2>
 
@@ -552,7 +566,7 @@ export const SettingsPage: React.FC = () => {
 
         {/* 2. Vector Embedding & Semantic Search Configuration */}
         <div className="space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h2 id="settings-embedding" tabIndex={-1} className="archive-heading scroll-mt-16">
             {t('settings.embeddingSection')}
           </h2>
           <EmbeddingSettingsCard />
@@ -560,7 +574,7 @@ export const SettingsPage: React.FC = () => {
 
         {/* 3. WebDAV connection settings */}
         <div className="space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h2 id="settings-webdav" tabIndex={-1} className="archive-heading scroll-mt-16">
             {t('settings.webdavSection')}
           </h2>
           <WebdavSyncCard />
@@ -568,7 +582,7 @@ export const SettingsPage: React.FC = () => {
 
         {/* 4. Physical Storage & Local Paths */}
         <div className="space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h2 id="settings-storage" tabIndex={-1} className="archive-heading scroll-mt-16">
             {t('settings.storageSection')}
           </h2>
 
@@ -691,7 +705,7 @@ export const SettingsPage: React.FC = () => {
 
         {/* 5. System Health Diagnostics */}
         <div className="space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h2 id="settings-diagnostics" tabIndex={-1} className="archive-heading scroll-mt-16">
             {t('settings.diagnosticsSection')}
           </h2>
           <DiagnosticsCard />
@@ -699,7 +713,7 @@ export const SettingsPage: React.FC = () => {
 
         {/* 6. About Browsory */}
         <div className="space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h2 id="settings-about" tabIndex={-1} className="archive-heading scroll-mt-16">
             {t('settings.aboutSection')}
           </h2>
           <AboutCard />

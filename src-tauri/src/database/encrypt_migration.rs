@@ -1,4 +1,3 @@
-use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -361,7 +360,7 @@ pub fn create_vault_database(
     data_dir: &Path,
     password: &str,
 ) -> AppResult<(VaultEnvelope, String, MasterKey)> {
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let (envelope, recovery, key) =
         create_vault_envelope(password, None, now).map_err(AppError::Security)?;
     create_vault_database_with_envelope(data_dir, envelope, key, now)
@@ -370,7 +369,7 @@ pub fn create_vault_database(
 
 /// Creates a passive, DPAPI-protected encrypted vault without user prompts.
 pub fn create_passive_vault_database(data_dir: &Path) -> AppResult<(VaultEnvelope, MasterKey)> {
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let (envelope, key) = create_auto_vault_envelope(now).map_err(AppError::Security)?;
     create_vault_database_with_envelope(data_dir, envelope, key, now)
 }
@@ -566,7 +565,7 @@ pub fn migrate_plaintext_to_sqlcipher(
 pub fn migrate_plaintext_to_sqlcipher_passive(
     data_dir: &Path,
 ) -> AppResult<(VaultEnvelope, MasterKey)> {
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let (envelope, master_key) = create_auto_vault_envelope(now).map_err(AppError::Security)?;
     let committed = migrate_with_envelope(
         data_dir,
@@ -583,7 +582,7 @@ fn migrate_with_space_preflight(
     password: &str,
     space_preflight: impl FnOnce(&Path, &Path) -> AppResult<()>,
 ) -> AppResult<(VaultEnvelope, String)> {
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let (envelope, recovery_key, master_key) =
         create_vault_envelope(password, None, now).map_err(AppError::Security)?;
     let (envelope, _) =

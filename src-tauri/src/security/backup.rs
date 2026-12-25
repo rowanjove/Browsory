@@ -1,4 +1,3 @@
-use chrono::Utc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,6 +12,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use super::envelope::{
     unwrap_master_key_with_dpapi, unwrap_master_key_with_password, unwrap_master_key_with_recovery,
     MasterKey, VaultEnvelope, MAX_ENVELOPE_BYTES,
+};
+use crate::database::procedure_m::{
+    compute_vault_data_digest, inspect_schema_state, VaultDataDigest,
 };
 use crate::database::sqlcipher::{check_encrypted_integrity, open_encrypted_database};
 use crate::database::{models::BackupInfo, repository};
@@ -108,7 +110,7 @@ fn write_orphan_backup_marker(
         "file_name": file_name,
         "file_path": published.to_string_lossy(),
         "file_size_bytes": bytes,
-        "created_at": Utc::now().timestamp_millis(),
+        "created_at": jiff::Timestamp::now().as_millisecond(),
         "record_error": reason,
     });
     let bytes = serde_json::to_vec_pretty(&payload).map_err(|error| error.to_string())?;
@@ -227,7 +229,7 @@ where
     let id = Uuid::new_v4();
     let file_name = format!(
         "{prefix}_{}_{id}.browsory-backup",
-        Utc::now().format("%Y%m%d_%H%M%S")
+        jiff::Timestamp::now().strftime("%Y%m%d_%H%M%S")
     );
     let published = backups_dir.join(&file_name);
     let partial = backups_dir.join(format!(".{file_name}.partial"));
@@ -290,7 +292,7 @@ where
     let manifest = BackupManifest {
         format_version: 1,
         app_version: env!("CARGO_PKG_VERSION").into(),
-        created_at: Utc::now().timestamp_millis(),
+        created_at: jiff::Timestamp::now().as_millisecond(),
         db_sha256: hash_checked(&work.staged_db, check)?,
         envelope_sha256: hash_checked(&work.stage.join(ENV), check)?,
         notes: None,
@@ -407,6 +409,49 @@ fn finalize_or_cleanup_backup<R>(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Creates a verified full encrypted backup bundle in an isolated temporary staging
+/// directory and returns its raw ZIP bytes WITHOUT registering an entry in the local
+/// `backups` table (used for remote WebDAV uploads so ephemeral staging paths never
+/// pollute local backup health checks).
+pub fn stage_encrypted_backup_bundle_with_operation(
+    operation: &crate::security::session::VaultOperation,
+    context: BackupVaultContext<'_>,
+    prefix: &str,
+) -> Result<Vec<u8>, String> {
+    let BackupVaultContext {
+        app_dir,
+        backups_dir,
+        key,
+        envelope,
+    } = context;
+    let check = || operation.check().map_err(|e| e.to_string());
+    let work = operation
+        .with_conn(|conn| {
+            prepare_staged_backup(conn, app_dir, backups_dir, envelope, prefix, &check)
+                .map_err(crate::error::AppError::System)
+        })
+        .map_err(|e| e.to_string())?;
+    let mut was_published = false;
+    let mut published_bytes = 0u64;
+    let result = (|| {
+        package_and_publish_backup(
+            &work,
+            key,
+            envelope,
+            backups_dir,
+            &check,
+            &mut was_published,
+            &mut published_bytes,
+        )?;
+        check()?;
+        fs::read(&work.published).map_err(|e| e.to_string())
+    })();
+    let _ = fs::remove_dir_all(&work.stage);
+    let _ = fs::remove_file(&work.partial);
+    let _ = fs::remove_file(&work.published);
+    result
 }
 
 /// Creates and publishes an encrypted backup while acquiring the vault write lock only for
@@ -709,6 +754,827 @@ fn extract_bundle(backup: &Path, directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Safely extracts and verifies a `.browsory-backup.zip` into a clean isolated target directory
+/// (reusing all ZIP preflight, size/symlink, and manifest SHA-256 checks) without touching any live vault.
+/// Returns `(archive_db_path, envelope_path)`.
+pub fn extract_verified_backup_to_isolated_dir(
+    backup_zip: &Path,
+    target_dir: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    fs::create_dir_all(target_dir).map_err(|e| format!("无法创建隔离恢复目录: {e}"))?;
+    let workspace = target_dir.join(super::restore::WORKSPACE);
+    if workspace.exists() {
+        let _ = fs::remove_dir_all(&workspace);
+    }
+    let res = (|| {
+        extract_bundle(backup_zip, target_dir)?;
+        let stage = workspace.join("incoming");
+        let bytes = fs::read(stage.join(MANIFEST)).map_err(|e| e.to_string())?;
+        let manifest: BackupManifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if manifest.format_version != 1 {
+            return Err("Unsupported backup format version".into());
+        }
+        if hash(&stage.join(DB))? != manifest.db_sha256
+            || hash(&stage.join(ENV))? != manifest.envelope_sha256
+        {
+            return Err("Backup database or envelope hash mismatch".into());
+        }
+        let _ = VaultEnvelope::load_from_dir(&stage)?.ok_or("Missing backup envelope")?;
+
+        for name in [DB, ENV, MANIFEST] {
+            let dst = target_dir.join(name);
+            if dst.exists() {
+                fs::remove_file(&dst).map_err(|e| e.to_string())?;
+            }
+            fs::rename(stage.join(name), &dst).map_err(|e| e.to_string())?;
+        }
+        Ok((target_dir.join(DB), target_dir.join(ENV)))
+    })();
+    let _ = fs::remove_dir_all(&workspace);
+    res
+}
+
+/// Trial-restore verification result produced without mutating the live vault (T24 / Q6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupVerificationReport {
+    pub valid: bool,
+    pub backup_name: String,
+    pub created_at: i64,
+    pub app_version: String,
+    pub schema_version: i32,
+    pub db_sha256: String,
+    pub envelope_sha256: String,
+    pub has_dpapi_wrap: bool,
+    pub requires_recovery_key_on_other_device: bool,
+    pub digest: VaultDataDigest,
+    pub warnings: Vec<String>,
+    pub restore_boundary_note: String,
+}
+
+/// Backup freshness, capacity, and corruption health report (T24 / Q6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupHealthStatus {
+    pub total_backups: u64,
+    pub latest_backup_at: Option<i64>,
+    pub age_hours: Option<f64>,
+    pub is_overdue_24h: bool,
+    pub available_bytes: u64,
+    pub estimated_required_bytes: u64,
+    pub disk_low_warning: bool,
+    pub orphan_backup_count: u64,
+    pub missing_or_corrupt_count: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Single verifiable visit exclusion carried over from the live vault during same-machine restore.
+#[derive(Debug, Clone)]
+pub struct CarryoverExclusion {
+    pub event_hash: String,
+    pub source_id: i64,
+    pub source_visit_id: i64,
+    pub deleted_at: i64,
+    pub source_uuid: Option<String>,
+    pub epoch: Option<i64>,
+    pub native_id: Option<i64>,
+    pub normalized_url: Option<String>,
+    pub visit_time: Option<i64>,
+}
+
+/// Durable page-level forget record carried over from the live vault during restore (ADR 15).
+#[derive(Debug, Clone)]
+pub struct CarryoverPageTombstone {
+    pub canonical_url: String,
+    pub normalized_url: String,
+    pub domain: String,
+    pub include_variants: bool,
+    pub forgotten_at: i64,
+}
+
+/// Exclusions, page-level forget tombstones, privacy rules, and grant revocations carried over
+/// from the live vault during same-machine restore (ADR 15).
+#[derive(Debug, Clone, Default)]
+pub struct PostRestoreCarryover {
+    pub exclusions: Vec<CarryoverExclusion>,
+    pub page_forget_tombstones: Vec<CarryoverPageTombstone>,
+    pub privacy_rules: Vec<(String, String, i64)>,
+    pub revoked_mcp_grants: Vec<(String, i64)>,
+    pub revoked_extension_clients: Vec<(String, i64)>,
+    pub revoked_sync_devices: Vec<(String, i64)>,
+}
+
+fn carryover_table_exists(conn: &Connection, name: &str) -> AppResult<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |r| r.get(0),
+    )?;
+    Ok(exists > 0)
+}
+
+/// Captures complete live-vault security carryover fail-closed (never discards SQL read errors).
+pub fn capture_post_restore_carryover(conn: &Connection) -> AppResult<PostRestoreCarryover> {
+    let mut carryover = PostRestoreCarryover::default();
+
+    if carryover_table_exists(conn, "visit_exclusions")? {
+        let mut stmt = conn.prepare(
+            "SELECT event_hash, source_id, source_visit_id, deleted_at,
+                    source_uuid, epoch, native_id, normalized_url, visit_time
+             FROM visit_exclusions",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CarryoverExclusion {
+                event_hash: r.get(0)?,
+                source_id: r.get(1)?,
+                source_visit_id: r.get(2)?,
+                deleted_at: r.get(3)?,
+                source_uuid: r.get(4)?,
+                epoch: r.get(5)?,
+                native_id: r.get(6)?,
+                normalized_url: r.get(7)?,
+                visit_time: r.get(8)?,
+            })
+        })?;
+        for row in rows {
+            carryover.exclusions.push(row?);
+        }
+    }
+
+    if carryover_table_exists(conn, "page_forget_tombstones")? {
+        let mut stmt = conn.prepare(
+            "SELECT canonical_url, normalized_url, domain, include_variants, forgotten_at
+             FROM page_forget_tombstones",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CarryoverPageTombstone {
+                canonical_url: r.get(0)?,
+                normalized_url: r.get(1)?,
+                domain: r.get(2)?,
+                include_variants: r.get::<_, i64>(3)? != 0,
+                forgotten_at: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            carryover.page_forget_tombstones.push(row?);
+        }
+    }
+
+    if carryover_table_exists(conn, "privacy_rules")? {
+        let mut stmt = conn.prepare(
+            "SELECT pattern, rule_type, created_at FROM privacy_rules WHERE enabled = 1",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        for row in rows {
+            carryover.privacy_rules.push(row?);
+        }
+    }
+
+    if carryover_table_exists(conn, "mcp_grants")? {
+        let mut stmt = conn
+            .prepare("SELECT grant_id, revoked_at FROM mcp_grants WHERE revoked_at IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in rows {
+            carryover.revoked_mcp_grants.push(row?);
+        }
+    }
+
+    if carryover_table_exists(conn, "extension_clients")? {
+        let mut stmt = conn.prepare(
+            "SELECT client_id, revoked_at FROM extension_clients WHERE revoked_at IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in rows {
+            carryover.revoked_extension_clients.push(row?);
+        }
+    }
+
+    if carryover_table_exists(conn, "sync_devices")? {
+        let mut stmt = conn.prepare(
+            "SELECT device_id, revoked_at FROM sync_devices WHERE revoked_at IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in rows {
+            carryover.revoked_sync_devices.push(row?);
+        }
+    }
+
+    Ok(carryover)
+}
+
+fn apply_post_restore_hardening(
+    conn: &mut Connection,
+    carryover: Option<&PostRestoreCarryover>,
+) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+
+    if let Some(carryover) = carryover {
+        // 1. Merge verifiable visit exclusions from the live vault and purge matching resurrected visits.
+        // Preserves "delete visit only" positive control: does not purge unrelated documents/URLs.
+        let mut exclusion_affected_url_ids = std::collections::HashSet::<i64>::new();
+        for item in &carryover.exclusions {
+            tx.execute(
+                "INSERT OR IGNORE INTO visit_exclusions(
+                    event_hash, source_id, source_visit_id, deleted_at,
+                    source_uuid, epoch, native_id, normalized_url, visit_time
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    item.event_hash,
+                    item.source_id,
+                    item.source_visit_id,
+                    item.deleted_at,
+                    item.source_uuid,
+                    item.epoch,
+                    item.native_id,
+                    item.normalized_url,
+                    item.visit_time
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            {
+                let mut stmt = tx
+                    .prepare("SELECT DISTINCT url_id FROM visits WHERE event_hash = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([&item.event_hash], |r| r.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    exclusion_affected_url_ids.insert(r.map_err(|e| e.to_string())?);
+                }
+            }
+            tx.execute(
+                "DELETE FROM visits WHERE event_hash = ?1",
+                [&item.event_hash],
+            )
+            .map_err(|e| e.to_string())?;
+            if let (Some(u), Some(id)) = (item.source_uuid.as_deref(), item.native_id) {
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT DISTINCT v.url_id FROM visits v
+                             JOIN visit_event_keys k ON k.visit_id = v.id
+                             WHERE k.source_uuid = ?1 AND k.native_id = ?2
+                               AND (?3 IS NULL OR k.epoch = ?3)",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![u, id, item.epoch], |r| r.get::<_, i64>(0))
+                        .map_err(|e| e.to_string())?;
+                    for r in rows {
+                        exclusion_affected_url_ids.insert(r.map_err(|e| e.to_string())?);
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM visits WHERE id IN (
+                        SELECT visit_id FROM visit_event_keys
+                        WHERE source_uuid = ?1 AND native_id = ?2
+                          AND (?3 IS NULL OR epoch = ?3)
+                     )",
+                    rusqlite::params![u, id, item.epoch],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        // Clean up derived indexes and unreferenced URLs for 0-visit URLs purged by visit exclusions,
+        // while strictly preserving URLs with standalone retention intent (documents/archives/favorites/tags/workspaces).
+        for url_id in exclusion_affected_url_ids {
+            let remaining_visits: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM visits WHERE url_id = ?1",
+                    rusqlite::params![url_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if remaining_visits > 0 {
+                continue;
+            }
+            for tbl in [
+                "page_embeddings",
+                "embedding_vectors_v2",
+                "url_topics",
+                "topic_suggestions",
+                "link_health",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {tbl} WHERE url_id = ?1"),
+                    rusqlite::params![url_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            let has_archive: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM offline_archives WHERE url_id = ?1)",
+                    rusqlite::params![url_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !has_archive {
+                tx.execute(
+                    "DELETE FROM page_contents WHERE url_id = ?1",
+                    rusqlite::params![url_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            let has_retention_intent: bool = has_archive
+                || tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM favorites WHERE url_id = ?1)
+                             OR EXISTS(SELECT 1 FROM url_tags WHERE url_id = ?1)
+                             OR EXISTS(SELECT 1 FROM documents WHERE url_id = ?1)
+                             OR EXISTS(SELECT 1 FROM workspace_items WHERE url_id = ?1)",
+                        rusqlite::params![url_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+            if !has_retention_intent {
+                tx.execute("DELETE FROM urls WHERE id = ?1", rusqlite::params![url_id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        // 2. Replay durable page-level forget tombstones: permanently purge resurrected pages,
+        // documents, versions, encrypted blobs, workspace items, QA sessions, embeddings, and archives.
+        for tomb in &carryover.page_forget_tombstones {
+            let include_variants_flag: i64 = if tomb.include_variants { 1 } else { 0 };
+            tx.execute(
+                "INSERT INTO page_forget_tombstones(canonical_url, normalized_url, domain, include_variants, forgotten_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(canonical_url, normalized_url, include_variants) DO UPDATE SET
+                     domain = excluded.domain,
+                     forgotten_at = MAX(page_forget_tombstones.forgotten_at, excluded.forgotten_at)",
+                rusqlite::params![
+                    &tomb.canonical_url,
+                    &tomb.normalized_url,
+                    &tomb.domain,
+                    include_variants_flag,
+                    tomb.forgotten_at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mut matched_url_ids: Vec<i64> = Vec::new();
+            let mut matched_canonicals: Vec<String> = vec![tomb.canonical_url.clone()];
+            {
+                let mut stmt = if tomb.include_variants {
+                    tx.prepare("SELECT id, url FROM urls WHERE normalized_url = ?1 OR url = ?2")
+                        .map_err(|e| e.to_string())?
+                } else {
+                    tx.prepare("SELECT id, url FROM urls WHERE url = ?1")
+                        .map_err(|e| e.to_string())?
+                };
+                let pairs: Vec<(i64, String)> = if tomb.include_variants {
+                    let rows = stmt
+                        .query_map(
+                            rusqlite::params![&tomb.normalized_url, &tomb.canonical_url],
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                } else {
+                    let rows = stmt
+                        .query_map(rusqlite::params![&tomb.canonical_url], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                };
+                for (uid, url_str) in pairs {
+                    matched_url_ids.push(uid);
+                    if !matched_canonicals.contains(&url_str) {
+                        matched_canonicals.push(url_str);
+                    }
+                }
+            }
+            if tomb.include_variants {
+                let mut stmt = tx
+                    .prepare("SELECT DISTINCT canonical_url FROM documents")
+                    .map_err(|e| e.to_string())?;
+                let doc_urls: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                for doc_url in doc_urls {
+                    if crate::history::normalize::normalize_url(&doc_url).normalized_url
+                        == tomb.normalized_url
+                        && !matched_canonicals.contains(&doc_url)
+                    {
+                        matched_canonicals.push(doc_url);
+                    }
+                }
+            }
+
+            if !matched_url_ids.is_empty() {
+                let placeholders = matched_url_ids
+                    .iter()
+                    .map(|_| "?")
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let id_params: Vec<&dyn rusqlite::ToSql> = matched_url_ids
+                    .iter()
+                    .map(|id| id as &dyn rusqlite::ToSql)
+                    .collect();
+                let qa_ids =
+                    crate::database::repository::deletion::find_referencing_qa_session_ids(
+                        &tx,
+                        &matched_url_ids,
+                    )
+                    .map_err(|e| e.to_string())?;
+                for qid in qa_ids {
+                    tx.execute("DELETE FROM ai_qa_sessions WHERE id = ?1", [qid])
+                        .map_err(|e| e.to_string())?;
+                }
+                tx.execute(
+                    &format!("DELETE FROM workspace_items WHERE url_id IN ({placeholders})"),
+                    id_params.as_slice(),
+                )
+                .map_err(|e| e.to_string())?;
+                let mut archive_uuids = Vec::new();
+                {
+                    let mut stmt = tx
+                        .prepare(&format!(
+                            "SELECT page_uuid FROM offline_archives WHERE url_id IN ({placeholders})"
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(id_params.as_slice(), |r| r.get::<_, String>(0))
+                        .map_err(|e| e.to_string())?;
+                    for r in rows {
+                        archive_uuids.push(r.map_err(|e| e.to_string())?);
+                    }
+                }
+                for pu in archive_uuids {
+                    tx.execute(
+                        "DELETE FROM legacy_archive_files WHERE page_uuid = ?1",
+                        [&pu],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                for tbl in [
+                    "visits",
+                    "url_tags",
+                    "favorites",
+                    "offline_archives",
+                    "page_contents",
+                    "page_embeddings",
+                    "url_topics",
+                    "topic_suggestions",
+                    "embedding_vectors_v2",
+                    "link_health",
+                ] {
+                    tx.execute(
+                        &format!("DELETE FROM {tbl} WHERE url_id IN ({placeholders})"),
+                        id_params.as_slice(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+
+            // Delete matching v21 documents/versions/blobs (even if url_id was NULL) and workspace refs.
+            let canon_placeholders = matched_canonicals
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(",");
+            let canon_params: Vec<&dyn rusqlite::ToSql> = matched_canonicals
+                .iter()
+                .map(|u| u as &dyn rusqlite::ToSql)
+                .collect();
+            tx.execute(
+                &format!(
+                    "DELETE FROM workspace_items
+                     WHERE doc_uuid IN (SELECT doc_uuid FROM documents WHERE canonical_url IN ({canon_placeholders}))
+                        OR pinned_version_id IN (
+                            SELECT dv.id FROM document_versions dv
+                            JOIN documents d ON d.doc_uuid = dv.doc_uuid
+                            WHERE d.canonical_url IN ({canon_placeholders})
+                        )"
+                ),
+                [canon_params.as_slice(), canon_params.as_slice()].concat().as_slice(),
+            )
+            .map_err(|e| e.to_string())?;
+
+            crate::archive::versions::delete_documents_for_urls_and_canonicals(
+                &tx,
+                &matched_url_ids,
+                &matched_canonicals,
+            )
+            .map_err(|e| e.to_string())?;
+
+            for url_str in &matched_canonicals {
+                tx.execute(
+                    "UPDATE sync_visit_events SET deleted_at = ?1, title = '', canonical_url = ''
+                     WHERE canonical_url = ?2 AND deleted_at IS NULL",
+                    rusqlite::params![now_ms, url_str],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            if !matched_url_ids.is_empty() {
+                let placeholders = matched_url_ids
+                    .iter()
+                    .map(|_| "?")
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let id_params: Vec<&dyn rusqlite::ToSql> = matched_url_ids
+                    .iter()
+                    .map(|id| id as &dyn rusqlite::ToSql)
+                    .collect();
+                tx.execute(
+                    &format!("DELETE FROM urls WHERE id IN ({placeholders})"),
+                    id_params.as_slice(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        // 3. Merge stricter enabled privacy rules from the live vault.
+        for (pattern, rule_type, created_at) in &carryover.privacy_rules {
+            tx.execute(
+                "INSERT INTO privacy_rules(pattern, rule_type, enabled, created_at)
+                 SELECT ?1, ?2, 1, ?3
+                 WHERE NOT EXISTS(
+                     SELECT 1 FROM privacy_rules WHERE lower(pattern) = lower(?1) AND rule_type = ?2
+                 )",
+                rusqlite::params![pattern, rule_type, created_at],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE privacy_rules SET enabled = 1 WHERE lower(pattern) = lower(?1) AND rule_type = ?2",
+                rusqlite::params![pattern, rule_type],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // 4. Replay explicit revocations captured from the live vault.
+        for (grant_id, revoked_at) in &carryover.revoked_mcp_grants {
+            tx.execute(
+                "UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, ?1) WHERE grant_id = ?2",
+                rusqlite::params![revoked_at, grant_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        for (client_id, revoked_at) in &carryover.revoked_extension_clients {
+            tx.execute(
+                "UPDATE extension_clients SET revoked_at = COALESCE(revoked_at, ?1) WHERE client_id = ?2",
+                rusqlite::params![revoked_at, client_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        for (device_id, revoked_at) in &carryover.revoked_sync_devices {
+            tx.execute(
+                "UPDATE sync_devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE device_id = ?2",
+                rusqlite::params![revoked_at, device_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 5. Freeze ALL restored external/agent/extension/device grants by default until re-confirmed (ADR 15).
+    tx.execute(
+        "UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, ?1)",
+        [now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE extension_clients SET revoked_at = COALESCE(revoked_at, ?1)",
+        [now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE sync_devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE is_local = 0",
+        [now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE sync_authorized_sources SET enabled = 0, updated_at = ?1",
+        [now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES('webdav_sync_enabled', '0')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 6. Require explicit re-consent for restored continuous sources and pause auto-sync until reviewed.
+    tx.execute(
+        "UPDATE sources SET enabled = 0 WHERE source_type NOT IN ('manual', 'takeout')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE source_consents
+         SET collection_mode = 'paused',
+             needs_reconsent = 1,
+             consent_rev = consent_rev + 1,
+             updated_at = ?1
+         WHERE source_id IN (SELECT id FROM sources WHERE source_type NOT IN ('manual', 'takeout'))",
+        [now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES('auto_sync_enabled', '0')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    repository::bump_privacy_policy_revision(&tx).map_err(|e| e.to_string())?;
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Performs an isolated trial-restore verification of a backup package without touching live data (T24).
+pub fn verify_backup_copy(
+    backup_path: &Path,
+    password: Option<&str>,
+    recovery_key: Option<&str>,
+    current_master_key: Option<&MasterKey>,
+    current_envelope: Option<&VaultEnvelope>,
+) -> Result<BackupVerificationReport, String> {
+    if !backup_path.is_file() {
+        return Err("指定的备份文件不存在".into());
+    }
+    let trial_root = std::env::temp_dir().join(format!("browsory-trial-verify-{}", Uuid::new_v4()));
+    fs::create_dir_all(&trial_root).map_err(|e| e.to_string())?;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(trial_root.clone());
+
+    extract_bundle(backup_path, &trial_root)?;
+    let stage = trial_root.join(super::restore::WORKSPACE).join("incoming");
+    let bytes = fs::read(stage.join(MANIFEST)).map_err(|e| e.to_string())?;
+    let manifest: BackupManifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if manifest.format_version != 1 {
+        return Err("Unsupported backup format version".into());
+    }
+    let actual_db_sha = hash(&stage.join(DB))?;
+    let actual_env_sha = hash(&stage.join(ENV))?;
+    if actual_db_sha != manifest.db_sha256 || actual_env_sha != manifest.envelope_sha256 {
+        return Err("备份包内数据库或信封 SHA-256 校验不匹配，文件可能已损坏或被篡改".into());
+    }
+
+    let envelope = VaultEnvelope::load_from_dir(&stage)?.ok_or("Missing backup envelope")?;
+    let master_key = if let Some(password) = password {
+        unwrap_master_key_with_password(&envelope, password)?
+    } else if let Some(recovery) = recovery_key {
+        unwrap_master_key_with_recovery(&envelope, recovery)?
+    } else if current_envelope == Some(&envelope) {
+        current_master_key
+            .cloned()
+            .ok_or("Current vault key is unavailable")?
+    } else if envelope.has_dpapi_wrap() {
+        unwrap_master_key_with_dpapi(&envelope).map_err(|e| {
+            format!(
+                "无法使用当前系统的本机密钥自动解封备份（{}），请提供备份口令或恢复密钥",
+                e
+            )
+        })?
+    } else {
+        return Err(
+            "该备份使用独立口令或另一恢复密钥，请提供原口令或恢复密钥进行试恢复验证".into(),
+        );
+    };
+
+    let conn = open_encrypted_database(&stage.join(DB), master_key.as_bytes(), false)
+        .map_err(|e| e.to_string())?;
+    if !check_encrypted_integrity(&conn).map_err(|e| e.to_string())? {
+        return Err("试恢复校验失败：SQLCipher 页面认证或 SQLite 完整性异常".into());
+    }
+    let schema = inspect_schema_state(&conn).map_err(|e| e.to_string())?;
+    repository::validate_vault_security_policy(&conn)
+        .map_err(|e| format!("备份安全策略校验失败: {e}"))?;
+    let digest = compute_vault_data_digest(&conn).map_err(|e| e.to_string())?;
+    drop(conn);
+
+    let mut warnings = Vec::new();
+    let has_dpapi_wrap = envelope.has_dpapi_wrap();
+    if has_dpapi_wrap {
+        warnings.push("该备份绑定了本机 DPAPI，在异机恢复时必须使用对应的恢复密钥。".into());
+    }
+    if schema.needs_upgrade {
+        warnings.push(format!(
+            "该备份为旧结构 v{}，正式恢复时将通过程序 M 升级至 v{}。",
+            schema.current_version, schema.latest_version
+        ));
+    }
+
+    let backup_name = backup_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup")
+        .to_string();
+
+    Ok(BackupVerificationReport {
+        valid: true,
+        backup_name,
+        created_at: manifest.created_at,
+        app_version: manifest.app_version,
+        schema_version: schema.current_version,
+        db_sha256: actual_db_sha,
+        envelope_sha256: actual_env_sha,
+        has_dpapi_wrap,
+        requires_recovery_key_on_other_device: has_dpapi_wrap,
+        digest,
+        warnings,
+        restore_boundary_note:
+            "恢复旧备份仅反映备份时刻的数据状态；同机恢复将合并当前可验证的删除排除与更严格隐私规则，并暂停外部采集等待重新确认。".into(),
+    })
+}
+
+/// Evaluates backup freshness (24h target), disk capacity, orphan markers, and missing/corrupt packages (T24).
+pub fn inspect_backup_health(conn: &Connection, app_dir: &Path) -> AppResult<BackupHealthStatus> {
+    let backups = repository::list_backups(conn)?;
+    let backups_dir = app_dir.join("backups");
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+
+    let mut missing_or_corrupt_count = 0u64;
+    let mut latest_valid_at: Option<i64> = None;
+    for b in &backups {
+        let p = Path::new(&b.file_path);
+        let ok = if p.is_file() {
+            File::open(p)
+                .ok()
+                .and_then(|mut f| preflight_zip(&mut f).ok())
+                .is_some()
+        } else {
+            false
+        };
+        if ok {
+            latest_valid_at =
+                Some(latest_valid_at.map_or(b.created_at, |cur| cur.max(b.created_at)));
+        } else {
+            missing_or_corrupt_count += 1;
+        }
+    }
+
+    let mut orphan_backup_count = 0u64;
+    if let Ok(entries) = fs::read_dir(&backups_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".orphan.json"))
+            {
+                orphan_backup_count += 1;
+            }
+        }
+    }
+
+    let db_bytes = fs::metadata(app_dir.join(DB)).map(|m| m.len()).unwrap_or(0);
+    let estimated_required_bytes = db_bytes.saturating_mul(2).saturating_add(SPACE_RESERVE);
+    let available_bytes = fs2::available_space(app_dir).unwrap_or(0);
+    let disk_low_warning = available_bytes < estimated_required_bytes;
+
+    let age_hours = latest_valid_at.map(|ts| {
+        let diff_ms = now_ms.saturating_sub(ts).max(0) as f64;
+        (diff_ms / 3_600_000.0 * 10.0).round() / 10.0
+    });
+    let is_overdue_24h = age_hours.map(|h| h > 24.0).unwrap_or(true);
+
+    let mut warnings = Vec::new();
+    if latest_valid_at.is_none() {
+        warnings.push("尚未创建有效的加密灾难恢复备份。".into());
+    } else if is_overdue_24h {
+        warnings.push("距离最近一次有效备份已超过 24 小时，建议立即创建并验证备份。".into());
+    }
+    if disk_low_warning {
+        warnings.push("当前磁盘剩余空间不足以安全生成下一次加密备份。".into());
+    }
+    if missing_or_corrupt_count > 0 {
+        warnings.push(format!(
+            "发现 {} 份备份文件缺失或损坏，请检查备份目录并重新创建可用备份。",
+            missing_or_corrupt_count
+        ));
+    }
+    if orphan_backup_count > 0 {
+        warnings.push(format!(
+            "发现 {} 份未登记的孤儿备份文件，可直接通过外部恢复入口验证使用。",
+            orphan_backup_count
+        ));
+    }
+
+    Ok(BackupHealthStatus {
+        total_backups: backups.len() as u64,
+        latest_backup_at: latest_valid_at,
+        age_hours,
+        is_overdue_24h,
+        available_bytes,
+        estimated_required_bytes,
+        disk_low_warning,
+        orphan_backup_count,
+        missing_or_corrupt_count,
+        warnings,
+    })
+}
+
 /// Validates before requesting lifecycle ownership. File replacement is handled
 /// by the durable restore journal after the callback has drained old work.
 pub fn restore_encrypted_backup_flow<F>(
@@ -722,6 +1588,63 @@ pub fn restore_encrypted_backup_flow<F>(
 ) -> Result<(MasterKey, VaultEnvelope), String>
 where
     F: FnOnce() -> Result<(), String>,
+{
+    restore_encrypted_backup_flow_with_carryover(
+        backup_path,
+        app_dir,
+        password,
+        recovery_key,
+        current_master_key,
+        current_envelope,
+        None,
+        before_replace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn restore_encrypted_backup_flow_with_carryover<F>(
+    backup_path: &Path,
+    app_dir: &Path,
+    password: Option<&str>,
+    recovery_key: Option<&str>,
+    current_master_key: Option<&MasterKey>,
+    current_envelope: Option<&VaultEnvelope>,
+    carryover: Option<&PostRestoreCarryover>,
+    before_replace: F,
+) -> Result<(MasterKey, VaultEnvelope), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    let cloned = carryover.cloned();
+    restore_encrypted_backup_flow_with_live_capture(
+        backup_path,
+        app_dir,
+        password,
+        recovery_key,
+        current_master_key,
+        current_envelope,
+        move || {
+            before_replace()?;
+            Ok(cloned)
+        },
+    )
+}
+
+/// Restores a verified backup package, atomically capturing live carryover right as the live
+/// session is locked/closed inside `before_replace_and_capture`, then applying post-restore
+/// hardening (forgets, revocations, grant freeze) before atomic file installation (ADR 15).
+#[allow(clippy::too_many_arguments)]
+pub fn restore_encrypted_backup_flow_with_live_capture<F>(
+    backup_path: &Path,
+    app_dir: &Path,
+    password: Option<&str>,
+    recovery_key: Option<&str>,
+    current_master_key: Option<&MasterKey>,
+    current_envelope: Option<&VaultEnvelope>,
+    before_replace_and_capture: F,
+) -> Result<(MasterKey, VaultEnvelope), String>
+where
+    F: FnOnce() -> Result<Option<PostRestoreCarryover>, String>,
 {
     if app_dir.join("restore.state.json").exists() {
         return Err("A previous restore must be recovered before starting another".into());
@@ -764,6 +1687,7 @@ where
                 "Backup credentials differ: provide its original passphrase or recovery key".into(),
             );
         };
+        // Pre-validate candidate backup before locking or touching the live session.
         {
             let mut conn = open_encrypted_database(&stage.join(DB), master_key.as_bytes(), false)
                 .map_err(|e| e.to_string())?;
@@ -781,6 +1705,8 @@ where
                 return Err("Backup schema is newer than this application".into());
             }
             crate::database::migrations::run_migrations(&mut conn).map_err(|e| e.to_string())?;
+            repository::validate_vault_security_policy(&conn)
+                .map_err(|e| format!("Backup security policy is invalid: {e}"))?;
             repository::query_history(&conn, &crate::database::HistoryFilter::default())
                 .map_err(|e| e.to_string())?;
             let _: i64 = conn
@@ -790,6 +1716,18 @@ where
                     |r| r.get(0),
                 )
                 .map_err(|e| e.to_string())?;
+        }
+
+        // Atomically acquire live replacement ownership and capture authoritative live carryover
+        // right before closing the live DB so concurrent forgets/revocations cannot slip through.
+        let final_carryover = before_replace_and_capture()?;
+
+        // Apply post-restore hardening (exclusions, page forget tombstones, revocations, default grant freeze)
+        // to the staged DB and re-verify full integrity + FKs + WAL truncate before installing.
+        {
+            let mut conn = open_encrypted_database(&stage.join(DB), master_key.as_bytes(), false)
+                .map_err(|e| e.to_string())?;
+            apply_post_restore_hardening(&mut conn, final_carryover.as_ref())?;
             let foreign_keys: i64 = conn
                 .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
                     r.get(0)
@@ -805,7 +1743,7 @@ where
                 return Err("Backup WAL checkpoint is busy".into());
             }
         }
-        before_replace()?;
+
         replacing = true;
         let old_key =
             current_master_key.ok_or("Current vault must be unlocked before replacement")?;
@@ -1147,6 +2085,56 @@ mod tests {
     }
 
     #[test]
+    fn restore_rejects_missing_security_policy_before_replacing_current_vault() {
+        use crate::database::encrypt_migration::create_vault_database;
+
+        let root = std::env::temp_dir().join(format!("browsory_restore_policy_{}", Uuid::new_v4()));
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        let password = "Synthetic-fixture-password";
+        let (source_env, _, source_key) = create_vault_database(&source, password).unwrap();
+        let (target_env, _, target_key) = create_vault_database(&target, password).unwrap();
+        let source_conn =
+            open_encrypted_database(&source.join(DB), source_key.as_bytes(), false).unwrap();
+        assert_eq!(
+            source_conn.execute("DELETE FROM app_security", []).unwrap(),
+            1
+        );
+        let backup = execute_encrypted_backup(
+            &source_conn,
+            &source,
+            &source.join("backups"),
+            "invalid-policy",
+            None,
+            &source_key,
+            &source_env,
+        )
+        .unwrap();
+        drop(source_conn);
+        let before = compute_file_sha256(&target.join(DB)).unwrap();
+        let envelope_before = fs::read(target.join(ENV)).unwrap();
+
+        let Err(error) = restore_encrypted_backup_flow(
+            Path::new(&backup.file_path),
+            &target,
+            Some(password),
+            None,
+            Some(&target_key),
+            Some(&target_env),
+            || panic!("invalid candidate reached the replacement checkpoint"),
+        ) else {
+            panic!("invalid security policy was accepted");
+        };
+        assert!(error.contains("Backup security policy is invalid"));
+        assert_eq!(compute_file_sha256(&target.join(DB)).unwrap(), before);
+        assert_eq!(fs::read(target.join(ENV)).unwrap(), envelope_before);
+        assert!(!target.join(super::super::restore::WORKSPACE).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn test_encrypted_backup_and_restore_lifecycle() {
         let root = std::env::temp_dir().join(format!("browsory_backup_test_{}", Uuid::new_v4()));
         let app_dir = root.join("app");
@@ -1158,7 +2146,7 @@ mod tests {
 
         let password = "TestPassphrase!2026";
         let (envelope, _recovery_str, master_key) =
-            create_vault_envelope(password, None, Utc::now().timestamp_millis()).unwrap();
+            create_vault_envelope(password, None, jiff::Timestamp::now().as_millisecond()).unwrap();
         envelope.save_atomic(&app_dir).unwrap();
 
         let db_path = app_dir.join("archive.db");

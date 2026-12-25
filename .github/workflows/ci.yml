@@ -18,6 +18,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Bind the verified Windows OpenSSL build inputs
+        shell: pwsh
+        run: ./scripts/windows-openssl-build-inputs.ps1 -GitHubEnvironmentFile $env:GITHUB_ENV
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -31,6 +34,26 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked --all-targets -- --test-threads=2
 
+  rust-msrv:
+    name: Rust 1.90 compatibility
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+        with:
+          toolchain: 1.90.0
+      - name: Bind the verified Windows OpenSSL build inputs
+        shell: pwsh
+        run: ./scripts/windows-openssl-build-inputs.ps1 -GitHubEnvironmentFile $env:GITHUB_ENV
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Check all Cargo targets at the minimum supported Rust version
+        working-directory: src-tauri
+        run: cargo check --locked --all-targets
+
   node:
     name: Frontend build and behavior tests
     runs-on: ubuntu-latest
@@ -41,24 +64,22 @@ jobs:
           node-version: '24.13.0'
       - uses: pnpm/action-setup@v3
         with:
-          version: '12.3.4'
+          version: '12.30.1'
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
-      - name: Audit dependencies
-        run: pnpm audit --audit-level high
 
   security-package:
     name: Windows SQLCipher package acceptance
     runs-on: windows-2022
-    needs: [rust, node]
+    needs: [rust, rust-msrv, node]
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v3
         with:
-          version: '12.3.4'
+          version: '12.30.1'
       - uses: actions/setup-node@v4
         with:
           node-version: '24.13.0'
@@ -69,17 +90,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Bind the verified Windows OpenSSL build inputs
+        shell: pwsh
+        run: ./scripts/windows-openssl-build-inputs.ps1 -GitHubEnvironmentFile $env:GITHUB_ENV
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
       - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/dependency-evidence
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: windows-dependency-evidence
+          path: ${{ runner.temp }}/browsory-dependencies/
+          if-no-files-found: error
       - run: pnpm test
       - run: pnpm build
       - name: Build and exercise actual linked SQLCipher in a new fixture directory
         working-directory: src-tauri
-        env:
-          STATIC_VCRUNTIME: 'true'
         run: cargo run --locked --release --example vault_performance -- 1000 '${{ runner.temp }}/browsory-security-fixture'
+      - name: Confirm the workload ran against the pinned OpenSSL provider
+        shell: pwsh
+        run: ./scripts/verify-sqlcipher-provider.ps1 -Report (Join-Path $env:RUNNER_TEMP 'browsory-security-fixture/report.json')
       - name: Verify rejection by an independent ordinary SQLite engine
         run: python scripts/verify-ordinary-sqlite.py '${{ runner.temp }}/browsory-security-fixture' encrypted/archive.db
       - name: Build Windows current-user installer

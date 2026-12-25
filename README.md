@@ -4,7 +4,7 @@
 
 # Browsory 浏览足迹
 
-**在本机汇总、搜索和回看多个浏览器的历史记录。**
+**在本机汇总、检索和整理多个浏览器的访问记录。**
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/github/v/release/rowanjove/Browsory)](https://github.com/rowanjove/Browsory/releases)
@@ -16,37 +16,51 @@
 
 ---
 
-Browsory 是一款 Windows 桌面应用，可将多个浏览器的访问记录保存在一个本地归档中，方便检索、筛选和查看统计。默认不把浏览记录发送到开发者服务器。
+Browsory 是一款面向 Windows 的本地桌面工具，把你分散在不同浏览器里的历史记录收进同一个加密归档里，方便检索、按站点与时间回看、整理研究笔记和统计分析。应用没有账户系统，默认不向开发者服务器发送任何浏览记录。
 
-## 功能
+## 核心功能
 
-- **汇总浏览器历史**：发现 Chrome、Edge、Brave、Vivaldi、Opera、Arc、Firefox 和 Zen 的配置文件，通过临时副本读取历史数据库。
-- **手动或定时同步**：按需同步所选来源，也可设置 Windows 计划任务定期增量同步。
-- **搜索与分析**：使用 SQLite FTS5 搜索标题和网址，按浏览器、域名、时间和收藏状态筛选，并查看访问趋势与域名统计。
-- **加密保险库**：数据库保险库使用 SQLCipher 加密本地归档，支持独立口令和恢复密钥。首次设置或迁移时请妥善保存恢复密钥。
-- **网页归档**：保存网页内容和附件供离线阅读。
-- **数据导入与导出**：导入 Google Takeout JSON 或外部 SQLite 历史库；可导出 CSV、JSON 和 Excel 文件。
-- **可选 AI 与 WebDAV**：可配置本地或兼容 OpenAI 的 AI 服务。WebDAV 目前支持保存服务器设置和测试连通性，双向同步尚未开放。使用远程 AI 时，请求所需的历史内容会发送到所选服务。
+- **记忆中心首页**：打开应用即可搜索标题、网址或关键词，一键查看今天、最近 7 天和收藏记录，并浏览最近访问、近期会话、关注主题与那年今日。共享屏幕前可一键隐藏首页动态（仅保留今日访问量和站点数）。
+- **多浏览器汇总（发现与授权分离）**：支持 Chrome、Edge、Brave、Vivaldi、Opera、Arc、Firefox 和 Zen。扫描浏览器配置为只读操作，你可以为每个来源单独设置「一次性导入」「应用内采集」「无头计划采集」或「暂停」。读取时仅操作临时副本，不修改原库，也不会关闭正在运行的浏览器。
+- **手动、应用内与计划同步**：支持手动同步、应用内增量监听，以及按需启用的 Windows 计划任务（仅同步已明确授权「无头计划采集」的来源）。关闭计划同步后会自动移除系统任务。数据源页提供健康检查与分段对账。
+- **多路全文检索与统计分析**：结合 SQLite FTS5、trigram、中文短词与拼写候选检索标题、网址与本地归档正文；支持按浏览器、来源、精确域名（`site:`）、时间和收藏筛选，并在统计页查看访问趋势、时段分布与站点排行。
+- **研究工作区与版本化离线归档**：可将网页保存为不可变版本快照（离线阅读通过 HTML 白名单净化，阻断脚本与外联请求），支持附件内容去重、版本差异对比、工作区笔记整理、固定版本引用与研究包导出（默认排除隐藏和私密网址）。仓库 `extension/` 目录另附 Chrome/Edge MV3 剪藏扩展源码（需手动加载与独立本地宿主，未随安装包捆绑）。
+- **加密保险库与可恢复性**：主库使用 SQLCipher 加密，支持 Windows 本机 DPAPI 自动保护或独立口令保护，配合恢复密钥确认、升级前自动校验备份以及隔离目录试恢复。从旧备份恢复时会自动重放遗忘记录并默认冻结原备份中的外部授权。
+- **导入、导出与「彻底遗忘此页」**：支持导入 Google Takeout JSON 与外部 SQLite 历史库（导入前自动核对已删除排除记录）；支持导出 CSV、JSON 和 Excel；执行「彻底遗忘此页」前会先预览所有关联记录、归档与引用数量，确认后原子清理并防止后续重导复活。
+- **默认关闭的可选功能**：
+  - **本地主题建议**：自动整理可撤销的主题标签，不影响你手动添加或删除的标签。
+  - **受控 AI 问答与语义检索**：支持配置本地或兼容 OpenAI 的模型服务；问答前先预览实际外发字段并由本地签发一次性确认凭证，可选仅发送协议与域名（不含路径与查询参数），自动排除私密、隐藏与内网记录并校验引用编号；语义检索按模型指纹隔离，无合格命中时自动退回词法检索。
+  - **本地只读 MCP 短期授权**：提供限时只读授权管理（仅开放 `search` 与 `read_excerpt`，锁库即拒止，删除/合并工作区自动撤权；独立外部 MCP stdio 宿主进程尚未随安装包捆绑）。
+  - **HTTPS WebDAV 加密备份**：支持检测服务器能力并将经本地验证的完整加密保险库包上传至你自己的 WebDAV 服务，强制使用独立同步密钥（与 WebDAV 登录密码分离），并支持空目录隔离解包恢复。多设备双向同步在界面中保持禁用，尚未开放。
 
 ## 界面预览
 
-![Browsory 历史记录](./docs/screenshots/history-zh.png)
+以下截图均使用合成示例数据截取。
 
-![Browsory 数据分析](./docs/screenshots/analytics-zh.png)
+![记忆中心](./docs/screenshots/home-zh.png)
 
-![Browsory 数据源](./docs/screenshots/sources-zh.png)
+![浏览足迹](./docs/screenshots/history-zh.png)
 
-![Browsory 设置](./docs/screenshots/settings-zh.png)
+![研究工作区](./docs/screenshots/workspace-zh.png)
 
-## 下载
+![数据洞察](./docs/screenshots/analytics-zh.png)
 
-从 [GitHub Releases](https://github.com/rowanjove/Browsory/releases) 下载 Windows x64 安装包或便携版。运行安装包需要 Microsoft Edge WebView2 Runtime。
+![数据源](./docs/screenshots/sources-zh.png)
 
-便携版目录中需保留 `portable.txt`；应用数据保存在程序旁的 `data` 目录。安装版数据保存在当前 Windows 用户的数据目录中。
+![AI 助手](./docs/screenshots/ai-zh.png)
+
+![系统设置](./docs/screenshots/settings-zh.png)
+
+## 下载与使用
+
+从 [GitHub Releases](https://github.com/rowanjove/Browsory/releases) 下载 Windows x64 安装包或便携版。运行应用需要 Microsoft Edge WebView2 Runtime。
+
+- **安装版**：运行 `Browsory_<version>_x64-setup.exe`，数据保存在当前 Windows 用户的数据目录。
+- **便携版**：解压后保留程序旁的 `portable.txt`，所有数据保存在同级 `data` 目录。
 
 ## 从源码构建
 
-需要 Node.js 20.19 或更高版本、pnpm 9 或更高版本、Rust 1.89 或更高版本，以及 Windows C++ 构建工具。
+环境要求：Node.js 20.19+、pnpm 12.30.1+、Rust 1.90+ 及 Windows C++ 构建工具。
 
 ```powershell
 git clone https://github.com/rowanjove/Browsory.git
@@ -55,19 +69,19 @@ pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-构建 Windows 安装包：
+构建 Windows 安装包与便携版：
 
 ```powershell
 pnpm build:windows
 ```
 
-## 隐私与安全边界
+## 隐私与安全说明
 
-- PIN 仅用于锁定应用界面，不加密数据库。数据库保险库使用独立口令或恢复密钥解锁。
-- 迁移旧明文数据库时会保留一份明文备份，直到你在设置中主动退役。删除文件不等同于 SSD 物理擦除。
-- CSV、JSON、Excel 导出文件不由保险库加密，请妥善保管。
-- 浏览器自己的历史数据库不会被 Browsory 加密或删除。详细说明见[隐私与安全](./docs/PRIVACY.md)。
+- 可选的 **4 位数字 PIN** 仅用于锁定应用界面，不替代数据库加密；数据库加密由本机 DPAPI 或独立口令及恢复密钥保护。独立口令模式不会隐式写入本机自动解封。
+- 从旧版明文库迁移后，原明文备份会保留到你在设置中手动退役。删除文件不等同于 SSD 物理擦除。
+- CSV、JSON 和 Excel 导出文件不由保险库加密，请妥善保存；诊断支持包默认不包含原始日志，导出前可预览全部脱敏内容。
+- Browsory 不会修改、删除或强制关闭你的浏览器。完整说明见 [隐私与安全说明](./docs/PRIVACY.md)。
 
 ## 许可证
 
-Browsory 使用 Apache License 2.0。第三方组件与随附 OpenSSL 文件的说明见[第三方许可](./docs/THIRD_PARTY_NOTICES.md)和仓库根目录的 [NOTICE](./NOTICE)。
+Browsory 使用 Apache License 2.0，完整文本见 [LICENSE](./LICENSE)。第三方组件与随附原生库的许可及版权声明见 [NOTICE](./NOTICE) 和 [第三方组件与许可](./docs/THIRD_PARTY_NOTICES.md)。

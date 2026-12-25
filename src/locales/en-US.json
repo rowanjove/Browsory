@@ -2,6 +2,7 @@
   "nav": {
     "home": "Memory Home",
     "history": "History",
+    "workspace": "Workspaces",
     "analytics": "Analytics",
     "sources": "Sources",
     "ai": "AI Assistant",
@@ -88,10 +89,9 @@
   },
   "processModal": {
     "title": "Snapshot sync did not finish",
-    "desc": "{{browser}} is writing its history database, so the read-only snapshot was inconsistent. You can retry snapshot sync. Closing the browser ends every window of that browser.",
+    "desc": "{{browser}} is actively writing to its history database, so the read-only snapshot was inconsistent. Save your open tabs and close {{browser}} manually if needed, then retry syncing.",
     "cancel": "Cancel",
-    "trySync": "Retry snapshot sync",
-    "closeAndSync": "Close browser, then sync"
+    "trySync": "Retry sync"
   },
   "settings": {
     "title": "Settings",
@@ -215,18 +215,18 @@
     "github": "GitHub repository",
     "close": "Close release notes",
     "done": "Got it",
-    "feature1Title": "Multi-browser history archive",
-    "feature1Description": "Detects profiles from Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox, and Zen. Browser databases are read through temporary copies and are not modified.",
-    "feature2Title": "Full-text search and analytics",
-    "feature2Description": "SQLite FTS5 searches titles and URLs with time, browser, domain, and favorite filters. Analytics include visit trends, hourly activity, and domain rankings.",
-    "feature3Title": "Encrypted vault and recovery",
-    "feature3Description": "The vault encrypts the local history database with SQLCipher and unlocks with a separate passphrase or recovery key. The optional PIN only locks the interface.",
-    "feature4Title": "Optional scheduled sync",
-    "feature4Description": "Configure a Windows scheduled task to incrementally sync enabled sources on a chosen interval. Turning the feature off removes its task.",
-    "feature5Title": "Import, page archives, and export",
-    "feature5Description": "Import Google Takeout JSON or external SQLite history, save offline pages, and export CSV, JSON, or Excel files. Exported files are not encrypted by the vault.",
-    "feature6Title": "Optional AI and WebDAV",
-    "feature6Description": "Configure a local or OpenAI-compatible AI service, or save WebDAV connection settings and test connectivity (two-way sync is not yet available). Data is sent to a configured service only when you enable and use that feature."
+    "feature1Title": "Recall Home & per-source browser consent",
+    "feature1Description": "Added the Recall Home page with a screen-sharing privacy toggle. Browser discovery stays read-only across Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox, and Zen, with per-source consent modes.",
+    "feature2Title": "Multi-branch search & analytics",
+    "feature2Description": "Combines FTS5, trigram, short-CJK, and typo-tolerant matching across titles, URLs, and local archives, with exact site: filters, source filters, bounded lists, and cached analytics.",
+    "feature3Title": "Research workspaces & versioned offline archives",
+    "feature3Description": "Save immutable offline page snapshots with strict HTML sanitization, content-addressed blob deduplication, version diffs, workspace notes, pinned references, and bundle export.",
+    "feature4Title": "Encrypted vault, safe upgrades & trial restore",
+    "feature4Description": "Encrypts local archives with SQLCipher using Windows DPAPI or an independent passphrase and recovery key confirmation, plus verified pre-upgrade backups and isolated trial restore.",
+    "feature5Title": "Atomic forget, privacy rules & import/export",
+    "feature5Description": "Preview impact before atomically forgetting a page across history, archives, vectors, and citations to prevent re-import resurrection. Supports Takeout/SQLite import, sanitized diagnostics, and CSV/JSON/Excel export.",
+    "feature6Title": "Opt-in AI, local read-only MCP & WebDAV backup",
+    "feature6Description": "Optionally enable explainable topic suggestions, preview-confirmed cited Q&A, model-fingerprinted semantic search, short-lived local read-only MCP grants, and encrypted HTTPS WebDAV backup (two-way sync remains disabled)."
   },
   "dialogs": {
     "closeExport": "Close export dialog",
@@ -236,14 +236,14 @@
     "closeDomain": "Close domain details",
     "closeSimilar": "Close similar pages",
     "closeTitle": "Close Browsory",
-    "closeDescription": "Closing the window keeps Browsory running and monitoring browser history. Choose what to do:",
+    "closeDescription": "Minimizing keeps Browsory running in the system tray. Only sources approved for automatic sync can update in the background.",
     "remember": "Remember my choice",
     "minimize": "Minimize to tray",
     "quit": "Quit",
     "saveBehaviorFailed": "Could not save close behavior",
     "minimizeFailed": "Could not minimize to tray",
     "quitFailed": "Could not quit the app",
-    "processWarning": "Closing the browser ends all of its windows; unsaved pages may be lost.",
+    "processWarning": "To protect your open tabs and unsaved work, Browsory never automatically or forcefully terminates browser processes.",
     "syncReadFailed": "Could not safely read the locked database. Close the browser and retry.",
     "syncFailed": "Closing the browser or syncing failed. Try again or close it manually."
   },

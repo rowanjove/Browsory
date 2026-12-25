@@ -1,5 +1,4 @@
 use super::session::{ConnectionHandle, ReadConnectionHandle, VaultOperation, VaultSession};
-use chrono::Utc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -8,9 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tracing::{info, warn};
 
 use super::envelope::{
-    change_envelope_password, enroll_dpapi_wrap, rotate_recovery_wrap,
-    unwrap_master_key_with_dpapi, unwrap_master_key_with_password, unwrap_master_key_with_recovery,
-    MasterKey, VaultEnvelope,
+    change_envelope_password, rotate_recovery_wrap, unwrap_master_key_with_dpapi,
+    unwrap_master_key_with_password, unwrap_master_key_with_recovery, MasterKey, VaultEnvelope,
 };
 use crate::database::encrypt_migration::{
     create_passive_vault_database, create_vault_database, is_plain_sqlite_database,
@@ -18,6 +16,8 @@ use crate::database::encrypt_migration::{
     recover_from_interrupted_migration,
 };
 use crate::database::migrations::run_migrations;
+use crate::database::procedure_m::{inspect_schema_state, upgrade_encrypted_vault_procedure_m};
+use crate::database::repository::validate_vault_security_policy;
 use crate::database::sqlcipher::{
     open_encrypted_database, open_encrypted_database_read_only, open_encrypted_database_with_cache,
 };
@@ -26,27 +26,42 @@ use crate::error::{AppError, AppResult};
 pub(crate) struct HeadlessVaultSession {
     conn: Option<Connection>,
     _master_key: MasterKey,
+    revocation: Arc<AtomicU64>,
+    generation: u64,
 }
 
 impl HeadlessVaultSession {
-    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
-        self.conn
+    fn check(&self) -> AppResult<()> {
+        if self.revocation.load(Ordering::Acquire) != self.generation {
+            return Err(AppError::VaultLocked("后台保险库会话已被锁定".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn connection_mut(&mut self) -> AppResult<&mut Connection> {
+        self.check()?;
+        Ok(self
+            .conn
             .as_mut()
-            .expect("headless vault connection active")
+            .expect("headless vault connection active"))
     }
 
     #[cfg(test)]
-    pub(crate) fn connection(&self) -> &Connection {
-        self.conn
+    pub(crate) fn connection(&self) -> AppResult<&Connection> {
+        self.check()?;
+        Ok(self
+            .conn
             .as_ref()
-            .expect("headless vault connection active")
+            .expect("headless vault connection active"))
     }
 }
 
 impl Drop for HeadlessVaultSession {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            if self.check().is_ok() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
             drop(conn);
         }
     }
@@ -180,11 +195,19 @@ impl VaultManager {
     pub(crate) fn revoke_active_session(&self) {
         // Set pending and advance generation as one indivisible operation.
         // No application locks, waker enumeration or I/O on native callbacks.
-        let _ = self
-            .revocation
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                Some(state.wrapping_add(2) | 1)
-            });
+        let mut state = self.revocation.load(Ordering::Acquire);
+        loop {
+            let revoked = state.wrapping_add(2) | 1;
+            match self.revocation.compare_exchange_weak(
+                state,
+                revoked,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => state = current,
+            }
+        }
     }
 
     /// Capture before queueing work, so old unlocks cannot reopen after a lock.
@@ -286,15 +309,42 @@ impl VaultManager {
     /// Register work against the current unlock. The operation cannot migrate
     /// into a future session and is drained before lock returns.
     pub fn begin_operation(&self) -> AppResult<VaultOperation> {
+        self.with_business_session(VaultSession::operation)
+    }
+
+    pub(crate) fn begin_operation_at_generation(
+        &self,
+        generation: u64,
+    ) -> AppResult<VaultOperation> {
+        self.with_business_session(|session| {
+            self.check_generation(generation)
+                .map_err(AppError::VaultLocked)?;
+            session.operation()
+        })
+    }
+
+    fn with_business_session<R>(
+        &self,
+        access: impl FnOnce(&Arc<VaultSession>) -> AppResult<R>,
+    ) -> AppResult<R> {
+        let active = self.active_conn.read().unwrap();
         if !self.is_unlocked() {
             return Err(AppError::VaultLocked("数据库保险库未解锁".into()));
         }
-        self.active_conn
+        if !self
+            .envelope
             .read()
             .unwrap()
             .as_ref()
-            .ok_or_else(|| AppError::VaultLocked("活动数据库连接不存在".into()))?
-            .operation()
+            .is_some_and(|envelope| envelope.recovery_key_confirmed)
+        {
+            return Err(AppError::VaultLocked("保险库恢复密钥尚未确认".into()));
+        }
+        access(
+            active
+                .as_ref()
+                .ok_or_else(|| AppError::VaultLocked("活动数据库连接不存在".into()))?,
+        )
     }
 
     pub fn with_conn<F, R>(&self, f: F) -> AppResult<R>
@@ -319,27 +369,11 @@ impl VaultManager {
     }
 
     pub fn connection(&self) -> AppResult<ConnectionHandle> {
-        if !self.is_unlocked() {
-            return Err(AppError::VaultLocked("数据库保险库未解锁".into()));
-        }
-        self.active_conn
-            .read()
-            .unwrap()
-            .as_ref()
-            .ok_or_else(|| AppError::VaultLocked("活动数据库连接不存在".into()))?
-            .handle()
+        self.with_business_session(VaultSession::handle)
     }
 
     pub fn read_connection(&self) -> AppResult<ReadConnectionHandle> {
-        if !self.is_unlocked() {
-            return Err(AppError::VaultLocked("数据库保险库未解锁".into()));
-        }
-        self.active_conn
-            .read()
-            .unwrap()
-            .as_ref()
-            .ok_or_else(|| AppError::VaultLocked("活动数据库连接不存在".into()))?
-            .read_handle()
+        self.with_business_session(VaultSession::read_handle)
     }
 
     fn open_read_pool(&self, master_key: &MasterKey) -> Result<Vec<Connection>, String> {
@@ -381,6 +415,12 @@ impl VaultManager {
             *self.status.write().unwrap() = VaultStatus::Locked;
             return Err(error);
         }
+        if let Err(error) = validate_vault_security_policy(&conn) {
+            *self.envelope.write().unwrap() = Some(envelope);
+            *self.status.write().unwrap() = VaultStatus::Locked;
+            return Err(format!("无法确认保险库安全策略，保持锁定: {error}"));
+        }
+        let _ = crate::process::jobs::recover_interrupted_jobs(&conn);
         let readers = match self.open_read_pool(&master_key) {
             Ok(readers) => readers,
             Err(error) => {
@@ -456,10 +496,19 @@ impl VaultManager {
     }
 
     pub fn regenerate_unconfirmed_recovery_key(&self, password: &str) -> Result<String, String> {
+        self.regenerate_unconfirmed_recovery_key_at_generation(password, self.request_generation()?)
+    }
+
+    pub(crate) fn regenerate_unconfirmed_recovery_key_at_generation(
+        &self,
+        password: &str,
+        generation: u64,
+    ) -> Result<String, String> {
         let _lifecycle = self
             .lifecycle
             .lock()
             .map_err(|_| "保险库生命周期锁不可用")?;
+        self.check_generation(generation)?;
         if !self.is_unlocked() {
             return Err("请先用口令解锁保险库".into());
         }
@@ -472,39 +521,63 @@ impl VaultManager {
         if key.as_bytes() != active_key.as_bytes() {
             return Err("保险库密钥与信封不匹配".into());
         }
-        let display = rotate_recovery_wrap(&mut envelope, &key, Utc::now().timestamp_millis())?;
-        envelope.save_atomic(&self.data_dir)?;
-        *self.envelope.write().unwrap() = Some(envelope);
+        let display =
+            rotate_recovery_wrap(&mut envelope, &key, jiff::Timestamp::now().as_millisecond())?;
+        self.commit_recovery_envelope(envelope, generation)?;
         Ok(display)
     }
 
     /// Reissues an unconfirmed recovery key for a passive vault using the
     /// already-unlocked session key. Passive vaults do not retain a passphrase.
     pub fn regenerate_unconfirmed_recovery_key_from_session(&self) -> Result<String, String> {
+        self.regenerate_unconfirmed_recovery_key_from_session_at_generation(
+            self.request_generation()?,
+        )
+    }
+
+    pub(crate) fn regenerate_unconfirmed_recovery_key_from_session_at_generation(
+        &self,
+        generation: u64,
+    ) -> Result<String, String> {
         let _lifecycle = self
             .lifecycle
             .lock()
             .map_err(|_| "保险库生命周期锁不可用")?;
+        self.check_generation(generation)?;
         if !self.is_unlocked() {
             return Err("请先解锁保险库".into());
         }
         let mut envelope = self.envelope().ok_or("保险库元数据缺失")?;
+        if !envelope.has_dpapi_wrap() {
+            return Err("独立口令保险库需要验证口令后才能重发恢复密钥".into());
+        }
         if envelope.recovery_key_confirmed {
             return Err("恢复密钥已经确认，无需重发".into());
         }
         let active_key = self.master_key().ok_or("保险库主密钥不可用")?;
-        let display =
-            rotate_recovery_wrap(&mut envelope, &active_key, Utc::now().timestamp_millis())?;
-        envelope.save_atomic(&self.data_dir)?;
-        *self.envelope.write().unwrap() = Some(envelope);
+        let display = rotate_recovery_wrap(
+            &mut envelope,
+            &active_key,
+            jiff::Timestamp::now().as_millisecond(),
+        )?;
+        self.commit_recovery_envelope(envelope, generation)?;
         Ok(display)
     }
 
     pub fn confirm_recovery_key(&self, recovery_key: &str) -> Result<bool, String> {
+        self.confirm_recovery_key_at_generation(recovery_key, self.request_generation()?)
+    }
+
+    pub(crate) fn confirm_recovery_key_at_generation(
+        &self,
+        recovery_key: &str,
+        generation: u64,
+    ) -> Result<bool, String> {
         let _lifecycle = self
             .lifecycle
             .lock()
             .map_err(|_| "保险库生命周期锁不可用")?;
+        self.check_generation(generation)?;
         if !self.is_unlocked() {
             return Err("请先解锁保险库".into());
         }
@@ -518,10 +591,34 @@ impl VaultManager {
             return Ok(false);
         }
         envelope.recovery_key_confirmed = true;
-        envelope.updated_at = Utc::now().timestamp_millis();
-        envelope.save_atomic(&self.data_dir)?;
-        *self.envelope.write().unwrap() = Some(envelope);
+        envelope.updated_at = jiff::Timestamp::now().as_millisecond();
+        self.commit_recovery_envelope(envelope, generation)?;
         Ok(true)
+    }
+
+    // Callers hold lifecycle. Revocation never waits for an envelope write.
+    // The CAS orders the commit against revocation just before replacement:
+    // revocation first cancels it, commit first may finish while lock drains.
+    fn commit_recovery_envelope(
+        &self,
+        envelope: VaultEnvelope,
+        generation: u64,
+    ) -> Result<(), String> {
+        envelope.save_atomic_checked(&self.data_dir, || self.claim_recovery_commit(generation))?;
+        *self.envelope.write().unwrap() = Some(envelope);
+        Ok(())
+    }
+
+    fn claim_recovery_commit(&self, generation: u64) -> std::io::Result<()> {
+        self.revocation
+            .compare_exchange(generation, generation, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "操作已被较新的锁定请求取消，请重新操作",
+                )
+            })
     }
 
     /// Unlocks the vault using the user password
@@ -574,8 +671,7 @@ impl VaultManager {
             }
         };
 
-        let mut conn = match open_encrypted_database(&self.db_path(), master_key.as_bytes(), false)
-        {
+        let conn = match open_encrypted_database(&self.db_path(), master_key.as_bytes(), false) {
             Ok(c) => c,
             Err(e) => {
                 *self.status.write().unwrap() = VaultStatus::Locked;
@@ -583,12 +679,20 @@ impl VaultManager {
             }
         };
 
-        if let Err(e) = run_migrations(&mut conn) {
-            drop(conn);
-            let message = format!("数据库结构升级失败，已关闭连接并保留数据: {e}");
-            *self.status.write().unwrap() = VaultStatus::Error(message.clone());
-            return Err(message);
-        }
+        let conn = match upgrade_encrypted_vault_procedure_m(
+            &self.data_dir,
+            conn,
+            &master_key,
+            &envelope,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let message = format!("数据库结构升级失败，已关闭连接并保留数据: {e}");
+                *self.status.write().unwrap() = VaultStatus::Error(message.clone());
+                return Err(message);
+            }
+        };
 
         self.set_unlocked_at_generation(conn, master_key, envelope, request_generation)?;
         Ok(())
@@ -644,8 +748,7 @@ impl VaultManager {
             }
         };
 
-        let mut conn = match open_encrypted_database(&self.db_path(), master_key.as_bytes(), false)
-        {
+        let conn = match open_encrypted_database(&self.db_path(), master_key.as_bytes(), false) {
             Ok(c) => c,
             Err(e) => {
                 *self.status.write().unwrap() = VaultStatus::Locked;
@@ -653,12 +756,20 @@ impl VaultManager {
             }
         };
 
-        if let Err(e) = run_migrations(&mut conn) {
-            drop(conn);
-            let message = format!("数据库结构升级失败，已关闭连接并保留数据: {e}");
-            *self.status.write().unwrap() = VaultStatus::Error(message.clone());
-            return Err(message);
-        }
+        let conn = match upgrade_encrypted_vault_procedure_m(
+            &self.data_dir,
+            conn,
+            &master_key,
+            &envelope,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let message = format!("数据库结构升级失败，已关闭连接并保留数据: {e}");
+                *self.status.write().unwrap() = VaultStatus::Error(message.clone());
+                return Err(message);
+            }
+        };
 
         self.set_unlocked_at_generation(conn, master_key, envelope, request_generation)?;
         Ok(())
@@ -683,7 +794,7 @@ impl VaultManager {
             &mut updated_envelope,
             &master_key,
             new_password,
-            Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
         )
         .map_err(|e| format!("更新口令失败: {}", e))?;
 
@@ -759,8 +870,29 @@ impl VaultManager {
         Ok(loaded)
     }
 
+    fn finish_passive_startup(
+        &self,
+        conn: Connection,
+        master_key: MasterKey,
+        envelope: VaultEnvelope,
+        request_generation: u64,
+    ) -> Result<(), String> {
+        match validate_vault_security_policy(&conn) {
+            Ok(policy) if !policy.pin_enabled => {
+                self.set_unlocked_at_generation(conn, master_key, envelope, request_generation)
+            }
+            result => {
+                *self.envelope.write().unwrap() = Some(envelope);
+                *self.status.write().unwrap() = VaultStatus::Locked;
+                result
+                    .map(|_| ())
+                    .map_err(|error| format!("无法确认保险库安全策略，保持锁定: {error}"))
+            }
+        }
+    }
+
     /// Initializes or resumes passive OS-protected encryption at startup without prompting for a vault passphrase.
-    /// Legacy passphrase-only vaults remain `Locked` until unlocked once, and vaults with an active UI PIN stay
+    /// Passphrase-only vaults require an explicit credential, and vaults with an active UI PIN stay
     /// `Locked` until the user verifies their PIN.
     pub fn ensure_passive_vault_unlocked(&self) -> Result<(), String> {
         let request_generation = self.request_generation()?;
@@ -798,9 +930,7 @@ impl VaultManager {
                     *self.status.write().unwrap() = VaultStatus::Error(msg.clone());
                     return Err(msg);
                 }
-                self.set_unlocked_at_generation(conn, master_key, envelope, request_generation)?;
-                info!("已启用后台静默数据库加密并自动解锁");
-                Ok(())
+                self.finish_passive_startup(conn, master_key, envelope, request_generation)
             }
             VaultStatus::LegacyPlaintext => {
                 *self.status.write().unwrap() = VaultStatus::Unlocking;
@@ -829,14 +959,12 @@ impl VaultManager {
                     *self.status.write().unwrap() = VaultStatus::Error(msg.clone());
                     return Err(msg);
                 }
-                self.set_unlocked_at_generation(conn, master_key, envelope, request_generation)?;
-                info!("旧明文数据库已完成静默加密迁移并解锁");
-                Ok(())
+                self.finish_passive_startup(conn, master_key, envelope, request_generation)
             }
             VaultStatus::Locked => {
                 let envelope = self.load_or_cached_envelope()?;
                 if !envelope.has_dpapi_wrap() {
-                    // Legacy passphrase-only vault: keep Locked so user can unlock once and auto-enroll DPAPI.
+                    // A passphrase-only vault can be opened only with its own credential.
                     return Ok(());
                 }
                 *self.status.write().unwrap() = VaultStatus::Unlocking;
@@ -847,7 +975,7 @@ impl VaultManager {
                         return Err(format!("使用本机密钥自动解封失败: {}", e));
                     }
                 };
-                let mut conn =
+                let conn =
                     match open_encrypted_database(&self.db_path(), master_key.as_bytes(), false) {
                         Ok(c) => c,
                         Err(e) => {
@@ -855,30 +983,21 @@ impl VaultManager {
                             return Err(format!("打开加密数据库失败: {}", e));
                         }
                     };
-                if let Err(e) = run_migrations(&mut conn) {
-                    drop(conn);
-                    let msg = format!("数据库结构升级失败，已关闭连接并保留数据: {}", e);
-                    *self.status.write().unwrap() = VaultStatus::Error(msg.clone());
-                    return Err(msg);
-                }
-                let pin_enabled = conn
-                    .query_row(
-                        "SELECT pin_enabled FROM app_security WHERE id = 1",
-                        [],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .map(|v| v != 0)
-                    .unwrap_or(false);
-                if pin_enabled {
-                    drop(conn);
-                    drop(master_key);
-                    *self.envelope.write().unwrap() = Some(envelope);
-                    *self.status.write().unwrap() = VaultStatus::Locked;
-                    info!("已启用 4 位应用 PIN 锁，启动时保持保险库锁定等待 PIN 验证");
-                    return Ok(());
-                }
-                self.set_unlocked_at_generation(conn, master_key, envelope, request_generation)?;
-                Ok(())
+                let conn = match upgrade_encrypted_vault_procedure_m(
+                    &self.data_dir,
+                    conn,
+                    &master_key,
+                    &envelope,
+                    true,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = format!("数据库结构升级失败，已关闭连接并保留数据: {}", e);
+                        *self.status.write().unwrap() = VaultStatus::Error(msg.clone());
+                        return Err(msg);
+                    }
+                };
+                self.finish_passive_startup(conn, master_key, envelope, request_generation)
             }
             VaultStatus::Error(err) => Err(err),
             VaultStatus::Locking | VaultStatus::Unlocking | VaultStatus::Migrating => {
@@ -890,10 +1009,13 @@ impl VaultManager {
     /// Opens a lightweight, single-connection, low-cache SQLCipher session for headless background sync.
     /// Strictly requires an existing DPAPI-wrapped healthy vault with confirmed recovery key.
     pub(crate) fn open_headless_dpapi_session(&self) -> AppResult<HeadlessVaultSession> {
+        let generation = self.request_generation().map_err(AppError::VaultLocked)?;
         let _lifecycle = self
             .lifecycle
             .lock()
             .map_err(|_| AppError::System("保险库生命周期锁不可用".into()))?;
+        self.check_generation(generation)
+            .map_err(AppError::VaultLocked)?;
         match self.status() {
             VaultStatus::Locked => {}
             VaultStatus::Unconfigured => {
@@ -927,30 +1049,42 @@ impl VaultManager {
         }
         if !envelope.has_dpapi_wrap() {
             return Err(AppError::VaultLocked(
-                "保险库尚未绑定本机 DPAPI 自动密钥，请打开 Browsory 解锁一次以启用后台自动归档"
-                    .into(),
+                "独立口令保险库不允许使用本机密钥运行后台自动归档".into(),
             ));
         }
 
         let master_key = unwrap_master_key_with_dpapi(&envelope)
             .map_err(|e| AppError::Security(format!("本机 DPAPI 解封主密钥失败: {e}")))?;
 
-        let mut conn = open_encrypted_database_with_cache(
+        let conn = open_encrypted_database_with_cache(
             &self.db_path(),
             master_key.as_bytes(),
             false,
             -16_384,
         )?;
-        run_migrations(&mut conn)?;
+        // Headless CLI must NEVER execute first-time schema upgrades or accept unknown future versions.
+        let inspection = inspect_schema_state(&conn)?;
+        if inspection.needs_upgrade {
+            return Err(AppError::Migration(format!(
+                "数据库当前为 v{}，需要主程序 GUI 执行升级程序 M 至 v{}，后台无头任务已跳过",
+                inspection.current_version, inspection.latest_version
+            )));
+        }
+        validate_vault_security_policy(&conn)?;
+        self.check_generation(generation)
+            .map_err(AppError::VaultLocked)?;
 
         Ok(HeadlessVaultSession {
             conn: Some(conn),
             _master_key: master_key,
+            revocation: self.revocation.clone(),
+            generation,
         })
     }
 
-    /// Attaches OS automatic key wrapping (`dpapi_wrap`) to the currently unlocked envelope if absent.
-    pub fn enroll_dpapi_on_unlocked(&self) -> Result<bool, String> {
+    /// Constructs the persisted shape of a previously DPAPI-enabled vault in tests.
+    #[cfg(all(test, windows))]
+    fn enroll_dpapi_on_unlocked(&self) -> Result<bool, String> {
         let _lifecycle = self
             .lifecycle
             .lock()
@@ -964,8 +1098,8 @@ impl VaultManager {
         let master_key = self
             .master_key()
             .ok_or_else(|| "当前主密钥不可用".to_string())?;
-        let now_ms = Utc::now().timestamp_millis();
-        let changed = enroll_dpapi_wrap(&mut envelope, &master_key, now_ms)?;
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let changed = super::envelope::enroll_dpapi_wrap(&mut envelope, &master_key, now_ms)?;
         if !changed {
             return Ok(false);
         }
@@ -1033,8 +1167,7 @@ impl VaultManager {
             }
         };
 
-        let mut conn = match open_encrypted_database(&self.db_path(), master_key.as_bytes(), false)
-        {
+        let conn = match open_encrypted_database(&self.db_path(), master_key.as_bytes(), false) {
             Ok(c) => c,
             Err(e) => {
                 *self.status.write().unwrap() = VaultStatus::Locked;
@@ -1042,14 +1175,25 @@ impl VaultManager {
             }
         };
 
-        if let Err(e) = run_migrations(&mut conn) {
-            drop(conn);
-            let message = format!("数据库结构升级失败，已关闭连接并保留数据: {e}");
-            *self.status.write().unwrap() = VaultStatus::Error(message.clone());
-            return Err(message);
-        }
+        let conn = match upgrade_encrypted_vault_procedure_m(
+            &self.data_dir,
+            conn,
+            &master_key,
+            &envelope,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let message = format!("数据库结构升级失败，已关闭连接并保留数据: {e}");
+                *self.status.write().unwrap() = VaultStatus::Error(message.clone());
+                return Err(message);
+            }
+        };
 
-        match check_pin(&conn) {
+        let policy_check = validate_vault_security_policy(&conn)
+            .map_err(|error| format!("无法确认保险库安全策略，保持锁定: {error}"))
+            .and_then(|_| check_pin(&conn));
+        match policy_check {
             Ok(PassivePinCheck::AllowUnlock) => {
                 self.set_unlocked_at_generation(conn, master_key, envelope, request_generation)?;
                 Ok(PassiveResumeResult {
@@ -1168,6 +1312,83 @@ impl VaultManager {
         result
     }
 
+    fn close_active_session_with_capture<T, F>(&self, capture: F) -> AppResult<T>
+    where
+        F: FnOnce(&Connection) -> AppResult<T>,
+    {
+        let session = self.active_conn.write().unwrap().take();
+        if let Some(session) = &session {
+            session.revoke();
+        }
+        *self.status.write().unwrap() = VaultStatus::Locking;
+        let result = match session {
+            Some(session) => session.close_with_capture(capture),
+            None => Err(AppError::VaultLocked("活跃保险库会话已结束".into())),
+        };
+        self.master_key.write().unwrap().take();
+        if let Err(error) = &result {
+            *self.status.write().unwrap() =
+                VaultStatus::Error(format!("锁定时关闭数据库失败: {}", error));
+        } else {
+            *self.status.write().unwrap() = if self.envelope().is_some() {
+                VaultStatus::Locked
+            } else {
+                VaultStatus::Unconfigured
+            };
+        }
+        result
+    }
+
+    fn advance_session_generation_if_idle(&self) {
+        let state = self.revocation.load(Ordering::Acquire);
+        if state & 1 == 0 {
+            let _ = self.revocation.compare_exchange(
+                state,
+                state.wrapping_add(2),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// Promote a validated restore into a serialized replacement, atomically capturing
+    /// authoritative live carryover state after draining concurrent writers and right before
+    /// closing the active session so concurrent forgets or revocations cannot slip through (ADR 15).
+    pub fn begin_replacement_with_capture<T, F>(
+        &self,
+        operation: VaultOperation,
+        capture: F,
+    ) -> AppResult<(VaultReplacement<'_>, T)>
+    where
+        F: FnOnce(&Connection) -> AppResult<T>,
+    {
+        let lifecycle = self
+            .lifecycle
+            .try_lock()
+            .map_err(|_| AppError::VaultLocked("保险库正在锁定或更改，恢复已取消".into()))?;
+        operation.check()?;
+        let current = self
+            .active_conn
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| AppError::VaultLocked("恢复会话已结束".into()))?;
+        if !operation.belongs_to(&current) {
+            return Err(AppError::VaultLocked("恢复会话已经过期".into()));
+        }
+        drop(operation);
+        let captured = self.close_active_session_with_capture(capture)?;
+        self.advance_session_generation_if_idle();
+        Ok((
+            VaultReplacement {
+                manager: self,
+                _lifecycle: lifecycle,
+                installed: false,
+            },
+            captured,
+        ))
+    }
+
     /// Promote a validated restore into a serialized replacement. Never wait
     /// for lifecycle while registered: a concurrent lock may be draining us.
     pub fn begin_replacement(&self, operation: VaultOperation) -> AppResult<VaultReplacement<'_>> {
@@ -1187,6 +1408,7 @@ impl VaultManager {
         }
         drop(operation);
         self.close_active_session()?;
+        self.advance_session_generation_if_idle();
         Ok(VaultReplacement {
             manager: self,
             _lifecycle: lifecycle,
@@ -1237,6 +1459,93 @@ mod tests {
     use super::*;
     use std::fs;
     use uuid::Uuid;
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_persisted_pin_policy_denies_business_sessions() {
+        for invalid_policy in [
+            "DELETE FROM app_security",
+            "UPDATE app_security SET pin_enabled = 2",
+            "UPDATE app_security SET pin_enabled = 'invalid'",
+            "UPDATE app_security SET pin_enabled = 1 WHERE id = 1",
+            "UPDATE app_security SET pin_enabled = 1 WHERE id = 1;
+             INSERT INTO master_key_envelope (id, envelope_json, updated_at) VALUES(1, '{}', 0)",
+            "ALTER TABLE app_security RENAME TO prior_security;
+             CREATE TABLE app_security AS
+               SELECT * FROM prior_security UNION ALL SELECT * FROM prior_security;",
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("browsory_policy_reopen_{}", Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            {
+                let vault = VaultManager::new(root.clone());
+                vault.ensure_passive_vault_unlocked().unwrap();
+                let recovery = vault
+                    .regenerate_unconfirmed_recovery_key_from_session()
+                    .unwrap();
+                assert!(vault.confirm_recovery_key(&recovery).unwrap());
+                vault
+                    .with_conn_mut(|conn| {
+                        conn.execute_batch(invalid_policy)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                vault.lock().unwrap();
+            }
+
+            let reopened = VaultManager::new(root.clone());
+            assert!(reopened.open_headless_dpapi_session().is_err());
+            assert!(reopened.ensure_passive_vault_unlocked().is_err());
+            assert!(reopened
+                .resume_passive_vault_with_pin_check(|_| {
+                    panic!("invalid policy reached PIN verification")
+                })
+                .is_err());
+            assert_eq!(reopened.status(), VaultStatus::Locked);
+            assert!(reopened.begin_operation().is_err());
+            assert!(!reopened.is_unlocked());
+            drop(reopened);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn passive_plaintext_migration_preserves_the_pin_requirement() {
+        let root = std::env::temp_dir().join(format!("browsory_migrate_pin_{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        {
+            let mut plaintext = Connection::open(root.join("archive.db")).unwrap();
+            run_migrations(&mut plaintext).unwrap();
+            assert_eq!(
+                plaintext
+                    .execute(
+                        "UPDATE app_security SET pin_enabled = 1, pin_salt = 'synthetic-salt',
+                         pin_hash = ?1 WHERE id = 1",
+                        ["a".repeat(64)],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let vault = VaultManager::new(root.clone());
+        assert_eq!(vault.status(), VaultStatus::LegacyPlaintext);
+        vault.ensure_passive_vault_unlocked().unwrap();
+        assert_eq!(vault.status(), VaultStatus::Locked);
+        assert!(vault.begin_operation().is_err());
+        let resumed = vault
+            .resume_passive_vault_with_pin_check(|conn| {
+                let credentials = validate_vault_security_policy(conn).unwrap();
+                assert!(credentials.pin_enabled);
+                assert_eq!(credentials.pin_hash, Some("a".repeat(64)));
+                Ok(PassivePinCheck::PinRequired)
+            })
+            .unwrap();
+        assert!(resumed.pin_required);
+        assert!(!resumed.unlocked);
+        drop(vault);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn restore_close_cannot_acknowledge_a_newer_power_lock_request() {
@@ -1638,15 +1947,106 @@ mod tests {
     }
 
     #[test]
-    fn unlocked_session_can_reissue_an_unconfirmed_recovery_key_without_passphrase() {
+    fn queued_recovery_changes_cannot_mutate_a_reopened_vault() {
+        let root = std::env::temp_dir().join(format!("browsory_stale_recovery_{}", Uuid::new_v4()));
+        let password = "Stale-request-test-password";
+        let vault = VaultManager::new(root.clone());
+        let recovery_key = vault.create_vault(password).unwrap();
+        let original_envelope = vault.envelope().unwrap();
+        let generation = vault.request_generation().unwrap();
+        vault.lock().unwrap();
+        vault.unlock_with_password(password).unwrap();
+
+        assert!(vault
+            .confirm_recovery_key_at_generation(&recovery_key, generation)
+            .is_err());
+        assert!(vault
+            .regenerate_unconfirmed_recovery_key_at_generation(password, generation)
+            .is_err());
+        assert!(vault
+            .regenerate_unconfirmed_recovery_key_from_session_at_generation(generation)
+            .unwrap_err()
+            .contains("较新的锁定请求"));
+        assert_eq!(vault.envelope().unwrap(), original_envelope);
+        assert_eq!(
+            VaultEnvelope::load_from_dir(&root).unwrap().unwrap(),
+            original_envelope
+        );
+        assert!(vault.begin_operation().is_err());
+        assert!(vault.confirm_recovery_key(&recovery_key).unwrap());
+        assert!(vault.begin_operation().is_ok());
+
+        vault.lock().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn revocation_orders_against_staged_recovery_envelope_replacement() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for commit_first in [false, true] {
+            let root =
+                std::env::temp_dir().join(format!("browsory_recovery_commit_{}", Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let vault = VaultManager::unlocked_fixture(root.clone());
+            let generation = vault.request_generation().unwrap();
+            let old = vault.envelope().unwrap();
+            let mut candidate = old.clone();
+            candidate.updated_at += 1;
+            let (ready, wait_ready) = mpsc::channel();
+            let (resume, wait_resume) = mpsc::channel();
+            let result = std::thread::scope(|scope| {
+                let (vault, candidate, root) = (&vault, &candidate, &root);
+                let save = scope.spawn(move || {
+                    let _lifecycle = vault.lifecycle.lock().unwrap();
+                    candidate.save_atomic_checked(root, move || {
+                        if commit_first {
+                            vault.claim_recovery_commit(generation)?;
+                        }
+                        ready.send(()).unwrap();
+                        wait_resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                        if commit_first {
+                            Ok(())
+                        } else {
+                            vault.claim_recovery_commit(generation)
+                        }
+                    })
+                });
+                wait_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                vault.revoke_active_session();
+                assert!(vault.begin_operation_at_generation(generation).is_err());
+                resume.send(()).unwrap();
+                save.join().unwrap()
+            });
+            assert_eq!(result.is_ok(), commit_first);
+            let expected = if commit_first { candidate } else { old };
+            assert_eq!(
+                VaultEnvelope::load_from_dir(&root).unwrap().unwrap(),
+                expected
+            );
+            assert!(!fs::read_dir(&root).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")));
+            vault.lock().unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unlocked_passive_session_reissues_a_key_and_invalidates_the_previous_one() {
         let root = std::env::temp_dir().join(format!(
             "browsory_session_recovery_delivery_{}",
             Uuid::new_v4()
         ));
         fs::create_dir_all(&root).unwrap();
         let vault = VaultManager::new(root.clone());
+        vault.ensure_passive_vault_unlocked().unwrap();
         let lost_key = vault
-            .create_vault("Session-recovery-test-password")
+            .regenerate_unconfirmed_recovery_key_from_session()
             .unwrap();
         let replacement = vault
             .regenerate_unconfirmed_recovery_key_from_session()
@@ -1681,6 +2081,12 @@ mod tests {
         let recovery_key = vault.create_vault(password).expect("Create vault");
         assert_eq!(vault.status(), VaultStatus::Unlocked);
         assert!(vault.is_unlocked());
+        assert!(vault.begin_operation().is_err());
+        assert!(vault.connection().is_err());
+        assert!(vault.read_connection().is_err());
+        assert!(vault.confirm_recovery_key("invalid-recovery-key").is_err());
+        assert!(vault.begin_operation().is_err());
+        assert!(vault.confirm_recovery_key(&recovery_key).unwrap());
 
         // 3. Unlocked access: perform writes & reads
         vault.with_conn(|conn| {
@@ -1768,6 +2174,9 @@ mod tests {
         let recovery_key = vault
             .regenerate_unconfirmed_recovery_key_from_session()
             .unwrap();
+        assert!(vault.begin_operation().is_err());
+        assert!(vault.connection().is_err());
+        assert!(vault.read_connection().is_err());
         assert!(vault.confirm_recovery_key(&recovery_key).unwrap());
         assert!(vault.envelope().unwrap().recovery_key_confirmed);
 
@@ -1790,7 +2199,11 @@ mod tests {
         // 3. When PIN is enabled in DB, startup keeps the vault Locked until PIN verification succeeds.
         vault
             .with_conn(|conn| {
-                conn.execute("UPDATE app_security SET pin_enabled = 1 WHERE id = 1", [])?;
+                crate::database::repository::update_pin(
+                    conn,
+                    Some(&"a".repeat(64)),
+                    Some("synthetic-salt"),
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -1819,7 +2232,7 @@ mod tests {
         assert!(allowed.unlocked);
         assert_eq!(vault.status(), VaultStatus::Unlocked);
 
-        // 4. Legacy passphrase vault enrolls DPAPI once unlocked.
+        // 4. Preserve compatibility with an existing DPAPI wrap.
         let legacy_root =
             std::env::temp_dir().join(format!("browsory_legacy_enroll_{}", Uuid::new_v4()));
         fs::create_dir_all(&legacy_root).unwrap();
@@ -1842,12 +2255,18 @@ mod tests {
         // 5. Headless DPAPI session opens locked DPAPI vault and rejects unconfigured/non-DPAPI vaults.
         vault.lock().unwrap();
         {
-            let headless = vault.open_headless_dpapi_session().unwrap();
+            let mut headless = vault.open_headless_dpapi_session().unwrap();
             let count: i64 = headless
                 .connection()
+                .unwrap()
                 .query_row("SELECT COUNT(*) FROM urls", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(count, 1);
+            vault.revoke_active_session();
+            assert!(headless.connection_mut().is_err());
+            assert!(vault.open_headless_dpapi_session().is_err());
+            vault.lock().unwrap();
+            assert!(headless.connection().is_err());
         }
         let unconfigured_root =
             std::env::temp_dir().join(format!("browsory_unconf_headless_{}", Uuid::new_v4()));

@@ -226,8 +226,8 @@ export const SecuritySettingsCard: React.FC = () => {
                 'archive.db is silently encrypted at rest using SQLCipher (AES-256-CBC) with a Windows DPAPI-protected master key. Copied files cannot be read as plaintext, and no startup passphrase prompt is required.'
               )
             : ui(
-                'archive.db 采用 256 位 AES-CBC 页面级物理加密存储，主密钥由用户口令通过 Argon2id 派生密钥进行封装，并保存在独立的 vault.envelope.json 信封中。',
-                'archive.db is stored with 256-bit AES-CBC page encryption. The master key is wrapped with an Argon2id key derived from your passphrase in vault.envelope.json.'
+                '独立口令模式。保险库锁定后需用口令或恢复密钥重新打开。Windows 不会自动解封，应用关闭后也不会运行后台历史归档。',
+                'Independent passphrase mode. After locking, reopen the vault with its passphrase or recovery key. Windows does not open it automatically, and scheduled history collection is unavailable while the app is closed.'
               )}
         </div>
 

@@ -1,5 +1,7 @@
 export type BrowserType = 'chrome' | 'edge' | 'brave' | 'vivaldi' | 'custom';
 
+export type SourceCollectionMode = 'one_time' | 'in_app' | 'headless' | 'paused';
+
 export interface DiscoveredProfile {
   source_id?: number | null;
   browser: string;
@@ -9,6 +11,9 @@ export interface DiscoveredProfile {
   history_size_bytes: number;
   last_modified: number | null;
   is_running: boolean;
+  collection_mode?: SourceCollectionMode | null;
+  consent_rev?: number | null;
+  needs_reconsent?: boolean;
 }
 
 export interface Source {
@@ -22,7 +27,12 @@ export interface Source {
   last_visit_time: number;
   last_sync_at: number | null;
   enabled: boolean;
+  collection_mode: SourceCollectionMode;
+  consent_rev: number;
+  needs_reconsent: boolean;
 }
+
+export type HistoryFilterSource = Pick<Source, 'browser' | 'profile'>;
 
 export interface VisitListItem {
   id: number;
@@ -64,6 +74,7 @@ export interface VisitDetail {
 
 export interface HistoryFilter {
   search?: string;
+  source_ids?: number[];
   browsers?: string[];
   profiles?: string[];
   start_time?: number;
@@ -105,8 +116,110 @@ export interface SyncResult {
   duplicate_count: number;
   failed_count: number;
   duration_ms: number;
+  excluded_count?: number;
+  quarantined_count?: number;
   status?: 'success' | 'skipped' | 'failed';
   error?: string | null;
+}
+
+export interface SourceHealthItem {
+  source_id: number;
+  source_uuid: string;
+  browser: string;
+  profile: string;
+  source_type: string;
+  history_path: string;
+  enabled: boolean;
+  collection_mode: SourceCollectionMode;
+  consent_rev: number;
+  needs_reconsent: boolean;
+  epoch: number;
+  high_id: number;
+  high_time: number;
+  total_visits: number;
+  earliest_visit_time: number | null;
+  latest_visit_time: number | null;
+  checked_at: number | null;
+  last_sync_at: number | null;
+  reconciled_at: number | null;
+  reconcile_cursor_id: number;
+  health_status: 'unchecked' | 'no_change' | 'synced' | 'partial_success' | 'paused' | 'needs_reconsent' | 'failed' | string;
+  last_error: string | null;
+  last_read_count: number;
+  last_inserted_count: number;
+  last_duplicate_count: number;
+  last_excluded_count: number;
+  last_invalid_count: number;
+  quarantined_count: number;
+  total_exclusions: number;
+  lag_ms: number | null;
+}
+
+export interface SourceReconcileResult {
+  source_id: number;
+  source_uuid: string;
+  segment_start_id: number;
+  segment_end_id: number;
+  max_source_id: number;
+  completed_cycle: boolean;
+  read_count: number;
+  inserted_count: number;
+  duplicate_count: number;
+  excluded_count: number;
+  failed_count: number;
+  duration_ms: number;
+}
+
+export interface SourceVisitDigest {
+  source_id: number;
+  visit_count: number;
+  sha256: string;
+}
+
+export interface VaultDataDigest {
+  urls_count: number;
+  total_visits: number;
+  per_source_visits: SourceVisitDigest[];
+  favorites_count: number;
+  favorites_sha256: string;
+  url_tags_count: number;
+  url_tags_sha256: string;
+  exclusions_count: number;
+  exclusions_sha256: string;
+  archives_count: number;
+  archives_sha256: string;
+  legacy_files_count: number;
+  legacy_files_sha256: string;
+  privacy_rules_count: number;
+  privacy_rules_sha256: string;
+}
+
+export interface BackupVerificationReport {
+  valid: boolean;
+  backup_name: string;
+  created_at: number;
+  app_version: string;
+  schema_version: number;
+  db_sha256: string;
+  envelope_sha256: string;
+  has_dpapi_wrap: boolean;
+  requires_recovery_key_on_other_device: boolean;
+  digest: VaultDataDigest;
+  warnings: string[];
+  restore_boundary_note: string;
+}
+
+export interface BackupHealthStatus {
+  total_backups: number;
+  latest_backup_at: number | null;
+  age_hours: number | null;
+  is_overdue_24h: boolean;
+  available_bytes: number;
+  estimated_required_bytes: number;
+  disk_low_warning: boolean;
+  orphan_backup_count: number;
+  missing_or_corrupt_count: number;
+  warnings: string[];
 }
 
 export interface AppInfo {
@@ -125,9 +238,13 @@ export interface UpdateCheckResult {
   release_url?: string | null;
   notes?: string | null;
   update_available: boolean;
+  channel?: string;
+  downgrade_blocked?: boolean;
+  requires_signature_verification?: boolean;
+  auto_install_permitted?: boolean;
 }
 
-export type NavTab = 'home' | 'history' | 'analytics' | 'sources' | 'ai' | 'privacy' | 'settings';
+export type NavTab = 'home' | 'history' | 'workspace' | 'analytics' | 'sources' | 'ai' | 'privacy' | 'settings';
 
 export interface DomainStat {
   domain: string;
@@ -223,6 +340,60 @@ export interface AnalyticsSummary {
   weekly_heatmap: WeeklyHeatmapPoint[];
   forgotten_gems: ForgottenGemItem[];
   period_comparison: PeriodComparison;
+  policy_revision?: number;
+  from_cache?: boolean;
+  sampled?: boolean;
+  coverage_note?: string | null;
+}
+
+export interface SearchV2Request {
+  query: string;
+  source_ids?: number[];
+  browsers?: string[];
+  profiles?: string[];
+  from_ms?: number;
+  until_ms?: number;
+  sort?: 'relevance' | 'time_desc' | 'time_asc';
+  page_size?: number;
+  cursor?: string;
+  local_only?: boolean;
+  deep_search?: boolean;
+  budget_ms?: number;
+}
+
+export interface SearchV2Item {
+  visit_id: number;
+  url_id: number;
+  visit_time: number;
+  title: string;
+  url: string;
+  domain: string;
+  source_id: number;
+  browser: string;
+  profile: string;
+  visit_duration: number;
+  is_favorite: boolean;
+  score: number;
+  matched_fields: string[];
+  truncated: boolean;
+}
+
+export interface SearchCoverage {
+  candidate_urls_evaluated: number;
+  deep_search_used: boolean;
+  typo_expansion_used: boolean;
+  archive_fts_used: boolean;
+  elapsed_ms: number;
+}
+
+export interface SearchV2Response {
+  items: SearchV2Item[];
+  next_cursor: string | null;
+  has_more: boolean;
+  coverage: SearchCoverage;
+  degradation: string | null;
+  index_generation: string;
+  policy_revision: number;
 }
 
 export interface ExportOptions {
@@ -506,6 +677,7 @@ export interface TakeoutImportSummary {
   urls_inserted: number;
   visits_inserted: number;
   duplicates_skipped: number;
+  excluded_skipped?: number;
   invalid_records_skipped?: number;
   unknown_time_records?: number;
   duration_ms: number;
@@ -548,6 +720,20 @@ export interface DiagnosticsInfo {
   integrity_status: string;
   fts_status: string;
   sources: SourceDiagnostic[];
+}
+
+export interface DiagnosticsPreviewFile {
+  name: string;
+  size_bytes: number;
+  content: string;
+}
+
+export interface DiagnosticsBundlePreview {
+  bundle_id: string;
+  includes_logs: boolean;
+  estimated_bytes: number;
+  max_bytes: number;
+  files: DiagnosticsPreviewFile[];
 }
 
 export interface StorageBreakdown {
@@ -629,6 +815,7 @@ export interface SyncStatusReport {
 export type SchedulerHealthStatus =
   | 'registered'
   | 'disabled'
+  | 'cleanup_pending'
   | 'missing'
   | 'outdated_path'
   | 'unsupported'
@@ -681,5 +868,361 @@ export interface AutoSyncStatus {
   last_run?: AutoSyncRunItem | null;
   headless_notice?: string | null;
 }
+
+export interface ForgetPreview {
+  preview_token: string;
+  url_id: number;
+  url: string;
+  include_variants: boolean;
+  url_count: number;
+  visit_count: number;
+  tag_link_count: number;
+  favorite_count: number;
+  archive_count: number;
+  embedding_count: number;
+  topic_link_count: number;
+  link_health_count: number;
+  document_version_count: number;
+  asset_blob_count: number;
+  topic_suggestion_count: number;
+  embedding_v2_count: number;
+  workspace_item_count: number;
+  qa_reference_count: number;
+  delete_retained_references: boolean;
+  expires_at: number;
+}
+
+export interface ForgetCommitResult {
+  urls_deleted: number;
+  visits_deleted: number;
+  exclusions_recorded: number;
+  archives_deleted: number;
+  embeddings_deleted: number;
+  document_versions_deleted: number;
+  workspace_items_affected: number;
+  qa_sessions_deleted: number;
+}
+
+export interface AiCompletionRequest {
+  evidence_visit_ids: number[];
+  include_urls?: boolean;
+  language?: string;
+}
+
+// G4: Versioned Offline Archives, Research Workspaces & Extension Pairing (T40-T43)
+export interface DocumentVersionSummary {
+  id: number;
+  doc_uuid: string;
+  url_id?: number | null;
+  canonical_url: string;
+  title: string;
+  version_number: number;
+  content_sha256: string;
+  word_count: number;
+  capture_method: string;
+  extractor_version: string;
+  captured_at: number;
+  integrity_status: string;
+  asset_count: number;
+}
+
+export interface VersionAssetInfo {
+  asset_name: string;
+  blob_sha256: string;
+  mime_type: string;
+  size_bytes: number;
+  status: string;
+  missing_reason?: string | null;
+}
+
+export interface DocumentVersionDetail {
+  summary: DocumentVersionSummary;
+  markdown_text?: string | null;
+  plain_text: string;
+  sanitized_html?: string | null;
+  assets: VersionAssetInfo[];
+  integrity_verified: boolean;
+}
+
+export interface VersionDiffLine {
+  kind: 'added' | 'removed' | 'context' | string;
+  text: string;
+}
+
+export interface DocumentVersionDiff {
+  from_version_id: number;
+  to_version_id: number;
+  added_lines: number;
+  removed_lines: number;
+  unchanged_lines: number;
+  lines: VersionDiffLine[];
+}
+
+export interface SaveDocumentVersionPayload {
+  url_id?: number | null;
+  canonical_url: string;
+  title?: string | null;
+  domain?: string | null;
+  markdown?: string | null;
+  raw_html?: string | null;
+  capture_method: string;
+  extractor_version?: string | null;
+  assets?: Array<{ asset_name: string; mime_type: string; bytes: number[] }>;
+}
+
+export interface ResearchWorkspace {
+  id: number;
+  workspace_uuid: string;
+  name: string;
+  description?: string | null;
+  item_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorkspaceItemInput {
+  workspace_id: number;
+  url_id?: number | null;
+  doc_uuid?: string | null;
+  pinned_version_id?: number | null;
+  quote_anchor?: string | null;
+  quote_text?: string | null;
+  note?: string | null;
+  tags?: string[];
+}
+
+export interface WorkspaceItemDetail {
+  id: number;
+  workspace_id: number;
+  url_id?: number | null;
+  url?: string | null;
+  title?: string | null;
+  doc_uuid?: string | null;
+  pinned_version_id?: number | null;
+  pinned_version_number?: number | null;
+  pinned_version_sha256?: string | null;
+  quote_anchor?: string | null;
+  quote_text?: string | null;
+  note?: string | null;
+  tags: string[];
+  reference_status: 'valid' | 'url_deleted_version_pinned' | 'reference_missing' | string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorkspaceBundleReport {
+  workspace_name: string;
+  exported_items: number;
+  broken_references: number;
+  output_path: string;
+}
+
+export interface PairedExtensionClient {
+  client_id: string;
+  browser_family: string;
+  extension_id: string;
+  label: string;
+  created_at: number;
+  revoked_at?: number | null;
+  active: boolean;
+}
+
+export interface ExtensionPairingIssued {
+  client: PairedExtensionClient;
+  pairing_token: string;
+}
+
+// G5: Local Knowledge Suggestions (T50), Grounded Q&A (T51), Semantic v2 (T52), MCP Bridge (T53)
+export interface TopicSuggestionItem {
+  id: number;
+  url_id: number;
+  url: string;
+  title: string;
+  domain: string;
+  topic_name: string;
+  reason: string;
+  confidence: number;
+  status: 'pending' | 'accepted' | 'rejected' | 'reverted' | string;
+  applied_tag_id?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RedactedEvidenceField {
+  citation_index: number;
+  visit_id: number;
+  url_id: number;
+  title: string;
+  domain: string;
+  redacted_url?: string | null;
+  excerpt: string;
+}
+
+export interface OutboundAiPreview {
+  policy_revision: number;
+  evidence: RedactedEvidenceField[];
+  skipped_sensitive_count: number;
+  estimated_tokens: number;
+  stripped_fields: string[];
+  preview_token: string;
+  payload_sha256: string;
+  target_endpoint: string;
+  target_model: string;
+  include_urls: boolean;
+  expires_at: number;
+}
+
+export interface GroundedCitation {
+  citation_index: number;
+  visit_id: number;
+  url_id: number;
+  title: string;
+  domain: string;
+}
+
+export interface GroundedQaAnswer {
+  question: string;
+  answer: string;
+  refused: boolean;
+  refusal_reason?: string | null;
+  policy_revision: number;
+  citations: GroundedCitation[];
+  fallback_to_local_search: boolean;
+}
+
+export interface SemanticIndexStatus {
+  model_fingerprint_prefix: string;
+  endpoint_host: string;
+  model: string;
+  redaction_version: string;
+  active_dimension?: number | null;
+  total_eligible_urls: number;
+  indexed_current_fingerprint: number;
+  stale_fingerprint_vectors: number;
+  pending_urls: number;
+}
+
+export interface SemanticBatchIndexReport {
+  model_fingerprint: string;
+  indexed_count: number;
+  skipped_unchanged_count: number;
+  skipped_sensitive_count: number;
+  cancelled: boolean;
+}
+
+export interface SemanticSearchItem {
+  url_id: number;
+  visit_id: number;
+  url: string;
+  title: string;
+  domain: string;
+  visit_time: number;
+  lexical_rank?: number | null;
+  semantic_rank?: number | null;
+  cosine_similarity?: number | null;
+  rrf_score: number;
+  match_reason: string;
+}
+
+export interface SemanticSearchResponse {
+  items: SemanticSearchItem[];
+  model_fingerprint: string;
+  semantic_used: boolean;
+  degraded_to_lexical: boolean;
+  degradation_reason?: string | null;
+  policy_revision: number;
+}
+
+export interface McpGrantSummary {
+  grant_id: string;
+  client_name: string;
+  workspace_id?: number | null;
+  allowed_actions: string[];
+  expires_at: number;
+  max_results_per_call: number;
+  max_excerpt_bytes: number;
+  max_session_bytes: number;
+  bytes_returned: number;
+  revoked_at?: number | null;
+  created_at: number;
+  active: boolean;
+}
+
+export interface McpGrantIssued {
+  grant: McpGrantSummary;
+  bearer_token: string;
+  warning_notice: string;
+}
+
+export interface McpToolCallResult {
+  action: string;
+  grant_id: string;
+  bytes_charged: number;
+  bytes_remaining: number;
+  data: unknown;
+}
+
+// G6: Encrypted Remote Backup (G6a), Device Pairing & Replication Conflicts (G6b), Per-Source Auth (G6c)
+export interface WebDavCapabilities {
+  server_url: string;
+  dav_header: string;
+  allow_methods: string[];
+  supports_propfind: boolean;
+  supports_mkcol: boolean;
+  supports_etag: boolean;
+  supports_if_match: boolean;
+  server_banner: string;
+}
+
+export interface RemoteBackupPoint {
+  backup_id: string;
+  label: string;
+  created_at: number;
+  key_generation: number;
+  plaintext_sha256: string;
+  ciphertext_sha256: string;
+  plaintext_bytes: number;
+  ciphertext_bytes: number;
+  verified_readback: boolean;
+}
+
+export interface IsolatedRestoreReport {
+  backup_id: string;
+  target_file: string;
+  restored_bytes: number;
+  verified_plaintext_sha256: string;
+  key_generation: number;
+}
+
+export interface SyncDevice {
+  device_id: string;
+  label: string;
+  public_fingerprint: string;
+  key_generation: number;
+  is_local: boolean;
+  created_at: number;
+  revoked_at?: number | null;
+  active: boolean;
+}
+
+export interface SyncConflictRecord {
+  conflict_id: string;
+  entity_type: string;
+  entity_uuid: string;
+  local_json: string;
+  remote_json: string;
+  detected_at: number;
+  resolved_at?: number | null;
+  resolution?: string | null;
+}
+
+export interface SourceSyncAuthorization {
+  source_id: number;
+  remote_source_uuid: string;
+  enabled: boolean;
+  updated_at: number;
+}
+
+
 
 

@@ -25,6 +25,11 @@ pub(crate) fn validate(app_dir: &Path, target: &Path) -> AppResult<()> {
         .next()
         .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    if first.is_empty() {
+        return Err(AppError::Security(
+            "导出位置不能直接指向保险库根目录，请选择其他文件或目录".into(),
+        ));
+    }
     let protected = [
         "archive",
         "archive-retired",
@@ -34,6 +39,7 @@ pub(crate) fn validate(app_dir: &Path, target: &Path) -> AppResult<()> {
         "vault.restore",
         "snapshot-work",
         "backup-work",
+        "upgrade-staging",
         "temp",
         "plaintext-retired",
         "migration-recovery",
@@ -109,6 +115,8 @@ mod tests {
                 );
             }
         }
+        assert!(validate(&root, &root).is_err());
+        assert!(validate(&root, &root.join("upgrade-staging").join("archive.db")).is_err());
         assert!(validate(&root, &root.join("archive.staging.db")).is_err());
         assert!(validate(&root, &root.join("archive.legacy.staging.db")).is_err());
         assert!(validate(&root, &root.join("my-history.csv")).is_ok());

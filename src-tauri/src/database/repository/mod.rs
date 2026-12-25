@@ -16,7 +16,9 @@ use crate::error::{AppError, AppResult};
 
 mod privacy_policy;
 use privacy_policy::escape_like_literal;
-pub use privacy_policy::{build_hidden_rule_conditions, matches_privacy_rule};
+pub use privacy_policy::{
+    build_ai_rule_conditions, build_hidden_rule_conditions, matches_privacy_rule,
+};
 use privacy_policy::{build_rule_conditions, DataScope};
 
 pub mod auto_sync;
@@ -25,8 +27,13 @@ pub use auto_sync::*;
 pub mod sources;
 pub use sources::*;
 
+pub mod deletion;
+pub use deletion::{commit_forget_page, commit_forget_page_checked, preview_forget_page};
+
+pub mod workspaces;
+
 pub(crate) mod history_query;
-pub use history_query::query_history;
+pub use history_query::{list_history_filter_sources, query_history};
 
 pub fn get_visit_detail(conn: &Connection, visit_id: i64) -> AppResult<Option<VisitDetail>> {
     // Hidden rules are an output boundary, so load them before querying any
@@ -276,7 +283,26 @@ pub fn get_visit_detail(conn: &Connection, visit_id: i64) -> AppResult<Option<Vi
 // Favorites & Tags Repository Methods
 // ==========================================
 
+fn ensure_url_not_hidden(conn: &Connection, url_id: i64, action: &str) -> AppResult<()> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT url, COALESCE(domain, '') FROM urls WHERE id = ?1",
+            params![url_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((url, domain)) = row {
+        if is_url_hidden(conn, &domain, &url)? {
+            return Err(AppError::Security(format!(
+                "该网址命中隐藏隐私规则，拒绝{action}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn toggle_favorite(conn: &Connection, url_id: i64) -> AppResult<bool> {
+    ensure_url_not_hidden(conn, url_id, "修改收藏状态")?;
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM favorites WHERE url_id = ?1)",
         params![url_id],
@@ -287,7 +313,7 @@ pub fn toggle_favorite(conn: &Connection, url_id: i64) -> AppResult<bool> {
         conn.execute("DELETE FROM favorites WHERE url_id = ?1", params![url_id])?;
         Ok(false)
     } else {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         conn.execute(
             "INSERT INTO favorites (url_id, created_at) VALUES (?1, ?2)",
             params![url_id, now],
@@ -297,17 +323,42 @@ pub fn toggle_favorite(conn: &Connection, url_id: i64) -> AppResult<bool> {
 }
 
 pub fn list_tags(conn: &Connection) -> AppResult<Vec<TagItem>> {
-    let mut stmt = conn.prepare(
+    let active_rules = get_active_privacy_rules(conn)?;
+    let mut hidden_conditions = Vec::new();
+    let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    build_hidden_rule_conditions(
+        &active_rules,
+        "u.domain",
+        "u.url",
+        &mut hidden_conditions,
+        &mut param_values,
+    );
+    let hidden_join_sql = if hidden_conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {}", hidden_conditions.join(" AND "))
+    };
+    let sql = format!(
         r#"
-        SELECT t.id, t.name, t.color, count(ut.url_id)
+        SELECT t.id, t.name, t.color, COUNT(u.id) AS visible_count
         FROM tags t
         LEFT JOIN url_tags ut ON ut.tag_id = t.id
+        LEFT JOIN urls u ON u.id = ut.url_id
+            AND (
+                EXISTS(SELECT 1 FROM visits v WHERE v.url_id = u.id)
+                OR EXISTS(SELECT 1 FROM favorites f WHERE f.url_id = u.id)
+                OR EXISTS(SELECT 1 FROM offline_archives oa WHERE oa.url_id = u.id)
+                OR EXISTS(SELECT 1 FROM documents d WHERE d.url_id = u.id)
+            )
+            {hidden_join_sql}
         GROUP BY t.id
-        ORDER BY count(ut.url_id) DESC, t.name ASC
-        "#,
-    )?;
+        ORDER BY visible_count DESC, t.name ASC
+        "#
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params_ref: Vec<&dyn rusqlite::ToSql> = param_values.iter().map(|b| b.as_ref()).collect();
 
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map(params_ref.as_slice(), |row| {
         Ok(TagItem {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -323,13 +374,29 @@ pub fn list_tags(conn: &Connection) -> AppResult<Vec<TagItem>> {
     Ok(list)
 }
 
+fn url_tags_has_ownership_columns(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(url_tags)") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    for col in rows.flatten() {
+        if col.eq_ignore_ascii_case("origin") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn add_tag_to_url(conn: &Connection, url_id: i64, tag_name: &str) -> AppResult<()> {
+    ensure_url_not_hidden(conn, url_id, "添加标签")?;
     let trimmed = tag_name.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
 
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         "INSERT OR IGNORE INTO tags (name, created_at) VALUES (?1, ?2)",
         params![trimmed, now],
@@ -341,23 +408,168 @@ pub fn add_tag_to_url(conn: &Connection, url_id: i64, tag_name: &str) -> AppResu
         |r| r.get(0),
     )?;
 
-    conn.execute(
-        "INSERT OR IGNORE INTO url_tags (url_id, tag_id, created_at) VALUES (?1, ?2, ?3)",
-        params![url_id, tag_id, now],
-    )?;
+    if url_tags_has_ownership_columns(conn) {
+        // Manual tag addition explicitly takes user ownership and bumps link_revision so any prior
+        // topic suggestion can NEVER delete a user-owned or user-re-added tag link (ADR 15).
+        conn.execute(
+            "INSERT INTO url_tags (url_id, tag_id, created_at, origin, origin_suggestion_id, link_revision)
+             VALUES (?1, ?2, ?3, 'user', NULL, 1)
+             ON CONFLICT(url_id, tag_id) DO UPDATE SET
+                 origin = 'user',
+                 origin_suggestion_id = NULL,
+                 link_revision = url_tags.link_revision + 1",
+            params![url_id, tag_id, now],
+        )?;
+        let _ = conn.execute(
+            "UPDATE topic_suggestions
+             SET applied_tag_id = NULL, applied_link_revision = NULL
+             WHERE url_id = ?1 AND applied_tag_id = ?2",
+            params![url_id, tag_id],
+        );
+    } else {
+        conn.execute(
+            "INSERT OR IGNORE INTO url_tags (url_id, tag_id, created_at) VALUES (?1, ?2, ?3)",
+            params![url_id, tag_id, now],
+        )?;
+    }
 
     Ok(())
 }
 
 pub fn remove_tag_from_url(conn: &Connection, url_id: i64, tag_name: &str) -> AppResult<()> {
-    conn.execute(
-        r#"
-        DELETE FROM url_tags
-        WHERE url_id = ?1 AND tag_id = (SELECT id FROM tags WHERE name = ?2)
-        "#,
-        params![url_id, tag_name.trim()],
-    )?;
+    ensure_url_not_hidden(conn, url_id, "移除标签")?;
+    let trimmed = tag_name.trim();
+    let tag_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM tags WHERE name = ?1",
+            params![trimmed],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(tid) = tag_id {
+        conn.execute(
+            "DELETE FROM url_tags WHERE url_id = ?1 AND tag_id = ?2",
+            params![url_id, tid],
+        )?;
+        if url_tags_has_ownership_columns(conn) {
+            // Manual removal relinquishes suggestion ownership so later manual re-addition is protected.
+            let _ = conn.execute(
+                "UPDATE topic_suggestions
+                 SET applied_tag_id = NULL, applied_link_revision = NULL
+                 WHERE url_id = ?1 AND applied_tag_id = ?2",
+                params![url_id, tid],
+            );
+        }
+    }
     Ok(())
+}
+
+pub const KEY_PRIVACY_POLICY_REVISION: &str = "privacy_policy_revision";
+
+pub fn get_privacy_policy_revision(conn: &Connection) -> AppResult<i64> {
+    Ok(get_setting(conn, KEY_PRIVACY_POLICY_REVISION)?
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(0))
+}
+
+pub fn bump_privacy_policy_revision(conn: &Connection) -> AppResult<i64> {
+    let next = get_privacy_policy_revision(conn)?.saturating_add(1);
+    set_setting(conn, KEY_PRIVACY_POLICY_REVISION, &next.to_string())?;
+    Ok(next)
+}
+
+pub fn is_url_hidden(conn: &Connection, domain: &str, url: &str) -> AppResult<bool> {
+    let active_rules = get_active_privacy_rules(conn)?;
+    Ok(active_rules.iter().any(|rule| {
+        rule.enabled
+            && rule.rule_type == "hidden"
+            && matches_privacy_rule(&rule.pattern, domain, url)
+    }))
+}
+
+pub fn is_url_excluded_for_ai(conn: &Connection, domain: &str, url: &str) -> AppResult<bool> {
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Ok(true);
+    }
+    let active_rules = get_active_privacy_rules(conn)?;
+    Ok(active_rules
+        .iter()
+        .any(|rule| rule.enabled && matches_privacy_rule(&rule.pattern, domain, url)))
+}
+
+pub fn get_ai_authorized_visits_by_ids(
+    conn: &Connection,
+    visit_ids: &[i64],
+) -> AppResult<Vec<VisitListItem>> {
+    if visit_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let capped: Vec<i64> = visit_ids.iter().copied().take(150).collect();
+    let active_rules = get_active_privacy_rules(conn)?;
+    let mut ai_conds = Vec::new();
+    let mut ai_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    build_rule_conditions(
+        &active_rules,
+        DataScope::Ai,
+        "u.domain",
+        "u.url",
+        &mut ai_conds,
+        &mut ai_params,
+    );
+    let placeholders = capped.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let extra = if ai_conds.is_empty() {
+        String::new()
+    } else {
+        format!("AND {}", ai_conds.join(" AND "))
+    };
+    let sql = format!(
+        r#"
+        SELECT v.id, v.url_id, v.visit_time, COALESCE(u.title, ''), u.url, COALESCE(u.domain, ''),
+               s.browser, s.profile, COALESCE(v.visit_duration, 0), COALESCE(v.transition, 0),
+               EXISTS(SELECT 1 FROM favorites f WHERE f.url_id = u.id) as is_favorite
+        FROM visits v
+        JOIN urls u ON v.url_id = u.id
+        JOIN sources s ON v.source_id = s.id
+        WHERE v.id IN ({placeholders}) {extra}
+        ORDER BY v.visit_time DESC, v.id DESC
+        "#
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut query_params: Vec<&dyn rusqlite::ToSql> =
+        Vec::with_capacity(capped.len() + ai_params.len());
+    for id in &capped {
+        query_params.push(id);
+    }
+    for p in &ai_params {
+        query_params.push(p.as_ref());
+    }
+    let rows = stmt.query_map(query_params.as_slice(), |row| {
+        Ok(VisitListItem {
+            id: row.get(0)?,
+            url_id: row.get(1)?,
+            visit_time: row.get(2)?,
+            title: row.get(3)?,
+            url: row.get(4)?,
+            domain: row.get(5)?,
+            browser: row.get(6)?,
+            profile: row.get(7)?,
+            visit_duration: row.get(8)?,
+            transition: row.get(9)?,
+            is_favorite: row.get::<_, i64>(10)? != 0,
+        })
+    })?;
+    let mut items = Vec::new();
+    for row in rows {
+        let item = row?;
+        if active_rules.iter().any(|rule| {
+            rule.enabled && matches_privacy_rule(&rule.pattern, &item.domain, &item.url)
+        }) {
+            continue;
+        }
+        items.push(item);
+    }
+    Ok(items)
 }
 
 pub fn delete_visits(conn: &Connection, visit_ids: &[i64]) -> AppResult<u32> {
@@ -379,11 +591,27 @@ pub fn delete_visits_checked(
     // the earlier chunks too.
     let transaction = conn.unchecked_transaction()?;
     let mut total_deleted = 0;
-    let deleted_at = chrono::Utc::now().timestamp_millis();
+    let deleted_at = jiff::Timestamp::now().as_millisecond();
+    let mut affected_url_ids = std::collections::HashSet::new();
+
     // Chunk by 500 to avoid SQLite SQLITE_MAX_VARIABLE_NUMBER limits
     for chunk in visit_ids.chunks(500) {
         check()?;
         let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let select_urls_sql = format!(
+            "SELECT DISTINCT url_id FROM visits WHERE id IN ({})",
+            placeholders
+        );
+        let select_params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        {
+            let mut stmt = transaction.prepare(&select_urls_sql)?;
+            let rows = stmt.query_map(select_params.as_slice(), |row| row.get::<_, i64>(0))?;
+            for row in rows {
+                affected_url_ids.insert(row?);
+            }
+        }
+
         let numbered_placeholders = chunk
             .iter()
             .enumerate()
@@ -391,8 +619,17 @@ pub fn delete_visits_checked(
             .collect::<Vec<_>>()
             .join(",");
         let tombstone_sql = format!(
-            "INSERT OR IGNORE INTO visit_exclusions(event_hash,source_id,source_visit_id,deleted_at) \
-             SELECT event_hash,source_id,source_visit_id,?1 FROM visits WHERE id IN ({})",
+            "INSERT OR IGNORE INTO visit_exclusions(
+                event_hash, source_id, source_visit_id, deleted_at,
+                source_uuid, epoch, native_id, normalized_url, visit_time
+             )
+             SELECT v.event_hash, v.source_id, v.source_visit_id, ?1,
+                    st.source_uuid, COALESCE(st.epoch, 1), v.source_visit_id,
+                    u.normalized_url, v.visit_time
+             FROM visits v
+             LEFT JOIN source_state st ON st.source_id = v.source_id
+             LEFT JOIN urls u ON u.id = v.url_id
+             WHERE v.id IN ({})",
             numbered_placeholders
         );
         let mut tombstone_params: Vec<&dyn rusqlite::ToSql> = vec![&deleted_at];
@@ -400,11 +637,65 @@ pub fn delete_visits_checked(
         transaction.execute(&tombstone_sql, tombstone_params.as_slice())?;
 
         let sql = format!("DELETE FROM visits WHERE id IN ({})", placeholders);
-
-        let params: Vec<&dyn rusqlite::ToSql> =
-            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-        let deleted = transaction.execute(&sql, params.as_slice())?;
+        let deleted = transaction.execute(&sql, select_params.as_slice())?;
         total_deleted += deleted;
+    }
+
+    // Clean up derived indexes and unreferenced URLs when no visits remain,
+    // while strictly preserving standalone favorites, offline archives, and tags.
+    for url_id in affected_url_ids {
+        check()?;
+        let remaining_visits: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM visits WHERE url_id = ?1",
+            params![url_id],
+            |row| row.get(0),
+        )?;
+        if remaining_visits > 0 {
+            continue;
+        }
+        transaction.execute(
+            "DELETE FROM page_embeddings WHERE url_id = ?1",
+            params![url_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM embedding_vectors_v2 WHERE url_id = ?1",
+            params![url_id],
+        )?;
+        transaction.execute("DELETE FROM url_topics WHERE url_id = ?1", params![url_id])?;
+        transaction.execute(
+            "DELETE FROM topic_suggestions WHERE url_id = ?1",
+            params![url_id],
+        )?;
+        transaction.execute("DELETE FROM link_health WHERE url_id = ?1", params![url_id])?;
+
+        let has_archive: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM offline_archives WHERE url_id = ?1)",
+            params![url_id],
+            |row| row.get(0),
+        )?;
+        if !has_archive {
+            transaction.execute(
+                "DELETE FROM page_contents WHERE url_id = ?1",
+                params![url_id],
+            )?;
+        }
+
+        let has_retention_intent: bool = has_archive
+            || transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM favorites WHERE url_id = ?1)
+                     OR EXISTS(SELECT 1 FROM url_tags WHERE url_id = ?1)
+                     OR EXISTS(SELECT 1 FROM documents WHERE url_id = ?1)
+                     OR EXISTS(SELECT 1 FROM workspace_items WHERE url_id = ?1)",
+                params![url_id],
+                |row| row.get(0),
+            )?;
+        if !has_retention_intent {
+            transaction.execute("DELETE FROM urls WHERE id = ?1", params![url_id])?;
+        }
+    }
+
+    if total_deleted > 0 {
+        bump_privacy_policy_revision(&transaction)?;
     }
 
     check()?;
@@ -433,9 +724,30 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> AppResult<()> {
 }
 
 pub fn toggle_source_enabled(conn: &Connection, source_id: i64, enabled: bool) -> AppResult<()> {
-    conn.execute(
-        "UPDATE sources SET enabled = ?1 WHERE id = ?2",
-        params![if enabled { 1 } else { 0 }, source_id],
+    let Some(existing) = get_source_by_id(conn, source_id)? else {
+        return Err(AppError::Browser("未找到指定数据源".into()));
+    };
+    if !enabled {
+        set_source_consent(
+            conn,
+            source_id,
+            super::models::SourceCollectionMode::Paused,
+            false,
+        )?;
+        return Ok(());
+    }
+    if existing.source_type == "takeout"
+        || (existing.source_type == "manual" && existing.browser == "custom")
+    {
+        return Err(AppError::ConsentRevoked(
+            "一次性文件导入来源仅支持手动重新导入，不能开启持续采集".into(),
+        ));
+    }
+    set_source_consent(
+        conn,
+        source_id,
+        super::models::SourceCollectionMode::InApp,
+        false,
     )?;
     Ok(())
 }
@@ -464,6 +776,10 @@ fn empty_analytics_summary(
             previous_count: 0,
             growth_rate: 0.0,
         },
+        policy_revision: 0,
+        from_cache: false,
+        sampled: false,
+        coverage_note: Some("全量聚合（已应用当前隐藏隐私规则）".into()),
     }
 }
 
@@ -483,9 +799,9 @@ pub fn get_analytics_summary_with_options(
     days: Option<u32>,
     summary_only: bool,
 ) -> AppResult<AnalyticsSummary> {
-    use chrono::{Datelike, Local, TimeZone, Timelike};
+    let zone = jiff::tz::TimeZone::system();
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let (min_visit_time, max_visit_time) = match (start_time, end_time) {
         (Some(st), Some(et)) => (st, et),
         (Some(st), None) => (st, now_ms),
@@ -626,16 +942,14 @@ pub fn get_analytics_summary_with_options(
     {
         let mut statement = conn.prepare(&calendar_sql)?;
         let mut rows = statement.query(time_params.as_slice())?;
-        let invalid_bucket = || AppError::Parse("本地时间统计结果无效".into());
         while let Some(row) = rows.next()? {
             let visit_ms: i64 = row.get(0)?;
-            let dt = Local
-                .timestamp_opt(visit_ms / 1000, 0)
-                .earliest()
-                .ok_or_else(invalid_bucket)?;
-            let day = dt.weekday().num_days_from_sunday() as usize;
+            let ts = jiff::Timestamp::from_millisecond(visit_ms)
+                .map_err(|_| AppError::Parse("本地时间统计结果无效".into()))?;
+            let dt = zone.to_datetime(ts);
+            let day = dt.weekday().to_sunday_zero_offset() as usize;
             let hour = dt.hour() as usize;
-            let date_key = (dt.year(), dt.month(), dt.day());
+            let date_key = (i32::from(dt.year()), dt.month() as u32, dt.day() as u32);
             *daily_counts.entry(date_key).or_insert(0) += 1;
             hourly_counts[hour] += 1;
             weekly_counts[day * 24 + hour] += 1;
@@ -817,6 +1131,7 @@ pub fn get_analytics_summary_with_options(
         growth_rate,
     };
 
+    let policy_revision = get_privacy_policy_revision(conn).unwrap_or(0);
     Ok(AnalyticsSummary {
         total_visits,
         unique_urls,
@@ -831,6 +1146,13 @@ pub fn get_analytics_summary_with_options(
         weekly_heatmap,
         forgotten_gems,
         period_comparison,
+        policy_revision,
+        from_cache: false,
+        sampled: false,
+        coverage_note: Some(format!(
+            "全量可见历史聚合（共 {} 条访问，已排除隐藏规则命中项，策略版本 v{}）",
+            total_visits, policy_revision
+        )),
     })
 }
 
@@ -954,7 +1276,7 @@ fn get_research_sessions_filtered(
     limit: u32,
     exclude_private: bool,
 ) -> AppResult<Vec<ResearchSession>> {
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let min_visit_time = match days {
         Some(d) if d > 0 => now_ms - (d as i64) * 86_400_000,
         _ => 0,
@@ -1147,7 +1469,7 @@ fn get_research_sessions_filtered(
 // ==========================================
 
 pub fn get_security_state(conn: &Connection) -> AppResult<SecurityState> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let has_envelope = get_master_key_envelope(conn)?.is_some();
     let row = conn.query_row(
         r#"
@@ -1198,28 +1520,75 @@ pub struct SecurityCredentials {
 }
 
 pub fn get_security_credentials(conn: &Connection) -> AppResult<SecurityCredentials> {
-    conn.query_row(
+    let mut stmt = conn.prepare(
         r#"
-        SELECT pin_enabled, pin_salt, pin_hash, failed_attempts, locked_until
-        FROM app_security WHERE id = 1
+        SELECT id, pin_enabled, pin_salt, pin_hash, failed_attempts, locked_until
+        FROM app_security LIMIT 2
         "#,
-        [],
-        |r| {
-            let pin_enabled: i64 = r.get(0)?;
-            let pin_salt: Option<String> = r.get(1)?;
-            let pin_hash: Option<String> = r.get(2)?;
-            let failed_attempts: i64 = r.get(3)?;
-            let locked_until: i64 = r.get(4)?;
-            Ok(SecurityCredentials {
-                pin_enabled: pin_enabled == 1,
-                pin_salt,
-                pin_hash,
-                failed_attempts,
-                locked_until,
-            })
-        },
-    )
-    .map_err(Into::into)
+    )?;
+    let mut rows = stmt.query([])?;
+    let row = rows
+        .next()?
+        .ok_or_else(|| AppError::Security("缺少保险库安全策略记录".into()))?;
+    let id: i64 = row.get(0)?;
+    let pin_enabled: i64 = row.get(1)?;
+    let credentials = SecurityCredentials {
+        pin_enabled: pin_enabled == 1,
+        pin_salt: row.get(2)?,
+        pin_hash: row.get(3)?,
+        failed_attempts: row.get(4)?,
+        locked_until: row.get(5)?,
+    };
+    if id != 1 || rows.next()?.is_some() {
+        return Err(AppError::Security(
+            "保险库安全策略记录不唯一或标识无效".into(),
+        ));
+    }
+    if !matches!(pin_enabled, 0 | 1)
+        || !(0..i64::MAX).contains(&credentials.failed_attempts)
+        || credentials.locked_until < 0
+    {
+        return Err(AppError::Security("保险库 PIN 策略值无效".into()));
+    }
+    Ok(credentials)
+}
+
+/// A vault may be opened only if the active PIN policy has usable credential material.
+pub fn validate_vault_security_policy(conn: &Connection) -> AppResult<SecurityCredentials> {
+    use crate::security::master_key::MasterKeyEnvelope;
+
+    fn is_hex(value: &str, length: usize) -> bool {
+        value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    let credentials = get_security_credentials(conn)?;
+    if credentials.pin_enabled {
+        let valid = if let Some(json) = get_master_key_envelope(conn)? {
+            let envelope: MasterKeyEnvelope = serde_json::from_str(&json)
+                .map_err(|_| AppError::Security("应用 PIN 信封无法读取".into()))?;
+            envelope.version == 1
+                && envelope.kdf_algorithm == "argon2id"
+                && is_hex(&envelope.pin_salt_hex, 32)
+                && is_hex(&envelope.pin_nonce_hex, 24)
+                && is_hex(&envelope.pin_ciphertext_hex, 96)
+                && is_hex(&envelope.recovery_salt_hex, 32)
+                && is_hex(&envelope.recovery_nonce_hex, 24)
+                && is_hex(&envelope.recovery_ciphertext_hex, 96)
+        } else {
+            credentials
+                .pin_salt
+                .as_deref()
+                .is_some_and(|salt| !salt.is_empty())
+                && credentials
+                    .pin_hash
+                    .as_deref()
+                    .is_some_and(|hash| is_hex(hash, 64))
+        };
+        if !valid {
+            return Err(AppError::Security("应用 PIN 凭据缺失或格式不受支持".into()));
+        }
+    }
+    Ok(credentials)
 }
 
 pub fn update_pin(
@@ -1227,7 +1596,7 @@ pub fn update_pin(
     pin_hash: Option<&str>,
     pin_salt: Option<&str>,
 ) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         r#"
         UPDATE app_security
@@ -1245,7 +1614,7 @@ pub fn update_pin(
 }
 
 pub fn clear_pin(conn: &Connection) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         r#"
         UPDATE app_security
@@ -1267,7 +1636,7 @@ pub fn record_pin_failure(
     new_attempts: i64,
     locked_until: i64,
 ) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         r#"
         UPDATE app_security
@@ -1282,7 +1651,7 @@ pub fn record_pin_failure(
 }
 
 pub fn reset_pin_failures(conn: &Connection) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         r#"
         UPDATE app_security
@@ -1302,7 +1671,7 @@ pub fn update_security_options(
     lock_on_minimize: bool,
     lock_on_sleep: bool,
 ) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         r#"
         UPDATE app_security
@@ -1384,7 +1753,7 @@ pub fn add_privacy_rule(
     pattern: &str,
     rule_type: &str,
 ) -> AppResult<PrivacyRule> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let trimmed = pattern.trim().to_lowercase();
     if trimmed.is_empty() {
         return Err(AppError::Parse("规则匹配模式不能为空".to_string()));
@@ -1403,6 +1772,7 @@ pub fn add_privacy_rule(
         params![trimmed, normalized_type, now],
     )?;
     let id = conn.last_insert_rowid();
+    bump_privacy_policy_revision(conn)?;
     Ok(PrivacyRule {
         id,
         pattern: trimmed,
@@ -1417,11 +1787,13 @@ pub fn toggle_privacy_rule(conn: &Connection, id: i64, enabled: bool) -> AppResu
         "UPDATE privacy_rules SET enabled = ?1 WHERE id = ?2",
         params![if enabled { 1 } else { 0 }, id],
     )?;
+    bump_privacy_policy_revision(conn)?;
     Ok(())
 }
 
 pub fn delete_privacy_rule(conn: &Connection, id: i64) -> AppResult<()> {
     conn.execute("DELETE FROM privacy_rules WHERE id = ?1", params![id])?;
+    bump_privacy_policy_revision(conn)?;
     Ok(())
 }
 
@@ -1436,7 +1808,7 @@ pub fn record_backup(
     file_size_bytes: u64,
     notes: Option<&str>,
 ) -> AppResult<BackupInfo> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         r#"
         INSERT INTO backups (file_name, file_path, file_size_bytes, created_at, status, notes)
@@ -1530,7 +1902,7 @@ pub fn save_master_key_envelope(
     envelope_json: &str,
     recovery_key_hash: Option<&str>,
 ) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         r#"
         INSERT INTO master_key_envelope (id, envelope_json, recovery_key_hash, updated_at)
@@ -1712,7 +2084,7 @@ pub fn create_smart_collection(
     query: &str,
     filter_json: Option<&str>,
 ) -> AppResult<SmartCollection> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     conn.execute(
         "INSERT INTO smart_collections (name, query, filter_json, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![name, query, filter_json, now],
@@ -1738,9 +2110,9 @@ pub fn get_website_ranking(
     end_time: Option<i64>,
     limit: Option<u32>,
 ) -> AppResult<Vec<WebsiteRankingItem>> {
-    use chrono::{Datelike, Local, TimeZone};
+    let zone = jiff::tz::TimeZone::system();
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let min_time = start_time.unwrap_or(0);
     let max_time = end_time.unwrap_or(now_ms);
     let top_limit = limit.unwrap_or(20).min(100) as i64;
@@ -1887,11 +2259,13 @@ pub fn get_website_ranking(
     while let Some(row) = days_rows.next()? {
         let domain: String = row.get(0)?;
         let visit_ms: i64 = row.get(1)?;
-        if let Some(dt) = Local.timestamp_opt(visit_ms / 1000, 0).earliest() {
-            active_days_map
-                .entry(domain)
-                .or_default()
-                .insert((dt.year(), dt.month(), dt.day()));
+        if let Ok(ts) = jiff::Timestamp::from_millisecond(visit_ms) {
+            let dt = zone.to_datetime(ts);
+            active_days_map.entry(domain).or_default().insert((
+                i32::from(dt.year()),
+                dt.month() as u32,
+                dt.day() as u32,
+            ));
         }
     }
 
@@ -2016,7 +2390,7 @@ pub fn get_domain_detail(
         });
     }
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let min_time = start_time.unwrap_or(0);
     let max_time = end_time.unwrap_or(now_ms);
 
@@ -2184,7 +2558,7 @@ pub fn get_domain_dynamics(
         format!("AND {}", hidden_conds.join(" AND "))
     };
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let min_time = start_time.unwrap_or_else(|| now_ms - 30 * 86_400_000);
     let max_time = end_time.unwrap_or(now_ms);
 
@@ -2299,17 +2673,21 @@ pub fn get_domain_dynamics(
 }
 
 fn local_day_millis_bounds(year: i32, month: u32, day: u32) -> Option<(i64, i64)> {
-    use chrono::{Local, NaiveDate, TimeZone};
-    let date = NaiveDate::from_ymd_opt(year, month, day)?;
-    let next = date.succ_opt()?;
-    let start_ms = Local
-        .from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
-        .earliest()?
-        .timestamp_millis();
-    let next_ms = Local
-        .from_local_datetime(&next.and_hms_opt(0, 0, 0)?)
-        .earliest()?
-        .timestamp_millis();
+    let date = jiff::civil::Date::new(
+        year.try_into().ok()?,
+        month.try_into().ok()?,
+        day.try_into().ok()?,
+    )
+    .ok()?;
+    let zone = jiff::tz::TimeZone::system();
+    let start_ms = history_query::day_start_ms(date, &zone)?;
+    let next_ms = date
+        .tomorrow()
+        .ok()?
+        .to_zoned(zone)
+        .ok()?
+        .timestamp()
+        .as_millisecond();
     Some((start_ms, next_ms - 1))
 }
 
@@ -2320,7 +2698,7 @@ pub fn get_on_this_day(
     page: Option<u32>,
     page_size: Option<u32>,
 ) -> AppResult<OnThisDayResult> {
-    use chrono::{Datelike, Local, TimeZone};
+    let zone = jiff::tz::TimeZone::system();
 
     let active_rules = get_active_privacy_rules(conn)?;
     let mut hidden_conds = Vec::new();
@@ -2339,13 +2717,16 @@ pub fn get_on_this_day(
         format!("AND {}", hidden_conds.join(" AND "))
     };
 
-    let date_str = target_date.unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
-    let parsed_date = chrono::NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d")
-        .map_err(|_| AppError::Parse("无效的日期格式，应为 YYYY-MM-DD".into()))?;
-    let target_year = parsed_date.year();
-    let target_month = parsed_date.month();
-    let target_day = parsed_date.day();
-    let max_allowed_year = Local::now().year() + 1;
+    let today = zone.to_datetime(jiff::Timestamp::now()).date();
+    let parsed_date = match target_date {
+        Some(date) => jiff::civil::Date::strptime("%Y-%m-%d", date.trim())
+            .map_err(|_| AppError::Parse("无效的日期格式，应为 YYYY-MM-DD".into()))?,
+        None => today,
+    };
+    let target_year = i32::from(parsed_date.year());
+    let target_month = parsed_date.month() as u32;
+    let target_day = parsed_date.day() as u32;
+    let max_allowed_year = i32::from(today.year()) + 1;
     if !(1970..=max_allowed_year).contains(&target_year) {
         return Err(AppError::Parse("查询年份超出合法范围".into()));
     }
@@ -2367,10 +2748,8 @@ pub fn get_on_this_day(
         });
     };
 
-    let min_year = Local
-        .timestamp_opt(min_visit_ms / 1000, 0)
-        .earliest()
-        .map(|dt| dt.year())
+    let min_year = jiff::Timestamp::from_millisecond(min_visit_ms)
+        .map(|ts| i32::from(zone.to_datetime(ts).year()))
         .unwrap_or(1970)
         .max(1970);
 
@@ -2489,7 +2868,7 @@ pub fn save_page_embeddings(
     conn: &Connection,
     records: &[(i64, String, Vec<f32>, &str)],
 ) -> AppResult<usize> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let mut stmt = conn.prepare_cached(
         r#"
         INSERT INTO page_embeddings (url_id, text_sample, embedding, dimension, model, created_at)
@@ -2542,7 +2921,9 @@ pub fn get_unindexed_urls(
         SELECT u.id, u.url, COALESCE(u.title, ''), COALESCE(u.domain, '')
         FROM urls u
         LEFT JOIN page_embeddings pe ON u.id = pe.url_id AND pe.model = ?1
-        WHERE pe.id IS NULL {}
+        WHERE pe.id IS NULL
+          AND EXISTS (SELECT 1 FROM visits v WHERE v.url_id = u.id)
+          {}
         ORDER BY (SELECT count(*) FROM visits v WHERE v.url_id = u.id) DESC, u.id DESC
         LIMIT ?
         "#,
@@ -2581,15 +2962,16 @@ pub fn get_embedding_indexing_status(
         &mut param_values,
     );
 
-    let where_clause = if exclude_conditions.is_empty() {
+    let extra_where = if exclude_conditions.is_empty() {
         String::new()
     } else {
-        format!("WHERE {}", exclude_conditions.join(" AND "))
+        format!("AND {}", exclude_conditions.join(" AND "))
     };
 
     let sql = format!(
         "SELECT COUNT(*), COALESCE(SUM(EXISTS(SELECT 1 FROM page_embeddings pe WHERE pe.url_id=u.id AND pe.model=?)),0)
-         FROM urls u {where_clause}"
+         FROM urls u
+         WHERE EXISTS (SELECT 1 FROM visits v WHERE v.url_id = u.id) {extra_where}"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut params_ref: Vec<&dyn rusqlite::ToSql> = vec![&model];
@@ -2634,6 +3016,19 @@ pub fn find_similar_pages(
     model: &str,
     limit: usize,
 ) -> AppResult<Vec<SimilarPageItem>> {
+    let target_meta: Option<(String, String, bool)> = conn
+        .query_row(
+            "SELECT u.url, COALESCE(u.domain, ''), EXISTS(SELECT 1 FROM visits v WHERE v.url_id = u.id) FROM urls u WHERE u.id = ?1",
+            params![url_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((target_url, target_domain, has_visits)) = target_meta else {
+        return Ok(Vec::new());
+    };
+    if !has_visits || is_url_excluded_for_ai(conn, &target_domain, &target_url)? {
+        return Ok(Vec::new());
+    }
     let target_embedding = match get_url_embedding(conn, url_id, model)? {
         Some(emb) => emb,
         None => return Ok(Vec::new()),
@@ -2664,7 +3059,10 @@ pub fn find_similar_pages(
                pe.embedding
         FROM page_embeddings pe
         JOIN urls u ON pe.url_id = u.id
-        WHERE pe.model = ?1 AND pe.url_id != ?2 {ai_clause}
+        WHERE pe.model = ?1
+          AND pe.url_id != ?2
+          AND EXISTS (SELECT 1 FROM visits v WHERE v.url_id = u.id)
+          {ai_clause}
         ORDER BY lvt DESC
         LIMIT 4000
         "#
@@ -2785,7 +3183,9 @@ pub fn hybrid_search_history(
                        COALESCE((SELECT max(v.visit_time) FROM visits v WHERE v.url_id = u.id), 0) as lvt
                 FROM urls_fts fts
                 JOIN urls u ON fts.rowid = u.id
-                WHERE urls_fts MATCH ?1 {ai_clause}
+                WHERE urls_fts MATCH ?1
+                  AND EXISTS (SELECT 1 FROM visits v WHERE v.url_id = u.id)
+                  {ai_clause}
                 ORDER BY rank
                 LIMIT 100
                 "#
@@ -2832,7 +3232,9 @@ pub fn hybrid_search_history(
                    pe.embedding
             FROM page_embeddings pe
             JOIN urls u ON pe.url_id = u.id
-            WHERE pe.model = ?1 {ai_clause}
+            WHERE pe.model = ?1
+              AND EXISTS (SELECT 1 FROM visits v WHERE v.url_id = u.id)
+              {ai_clause}
             ORDER BY lvt DESC
             LIMIT 4000
             "#
@@ -2895,7 +3297,7 @@ pub fn hybrid_search_history(
         }
     };
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
 
     // 4. Compute composite 4-layer scores (FTS + Vector RRF + Recency + Frequency + Favorites)
     let all_ids: Vec<i64> = url_details.keys().cloned().collect();
@@ -3054,7 +3456,7 @@ fn query_interest_evolution_with_scope_readonly(
         format!("AND {}", hidden_conds.join(" AND "))
     };
 
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let period_ms = (days as i64) * 86_400_000;
     let curr_start = now - period_ms;
     let prev_start = curr_start - period_ms;
@@ -3166,7 +3568,7 @@ mod tests {
             (9,'https://hidden.example/page','Needle hidden sentinel','hidden.example');
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<240)
             INSERT INTO visits(source_id,url_id,source_visit_id,visit_time,event_hash,imported_at)
-            SELECT 1,CASE WHEN i<3 THEN i WHEN i<120 THEN 2 ELSE 3 END,i,i,'ai-policy-'||i,0 FROM n;").unwrap();
+            SELECT 1,CASE WHEN i<=9 THEN i WHEN i<120 THEN 2 ELSE 3 END,i,i,'ai-policy-'||i,0 FROM n;").unwrap();
         let private = add_privacy_rule(&conn, "private.example", "private").unwrap();
         add_privacy_rule(&conn, "hidden.example", "hidden").unwrap();
         for query in ["", "Needle", "public.example/"] {
@@ -3232,7 +3634,7 @@ mod tests {
             (4,'file:///C:/synthetic/note.txt','Local file','');
             INSERT INTO topics(id,name,category,created_at) VALUES(1001,'Synthetic mixed','fixture',0),(1002,'Synthetic private only','fixture',0),(1003,'Synthetic internal only','fixture',0),(1004,'Synthetic file only','fixture',0);
             INSERT INTO url_topics(url_id,topic_id) VALUES(1,1001),(2,1001),(2,1002),(3,1003),(4,1004);").unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         for id in 1..=4 {
             conn.execute("INSERT INTO visits(source_id,url_id,source_visit_id,visit_time,event_hash,imported_at) VALUES(1,?1,?1,?2,?3,0)",params![id,now,format!("ai-evolution-{id}")]).unwrap();
         }
@@ -3395,7 +3797,7 @@ mod tests {
 
     #[test]
     fn analytics_preserves_local_calendar_privacy_and_window_semantics() {
-        use chrono::{Datelike, TimeZone, Timelike};
+        let local_zone = jiff::tz::TimeZone::system();
         let mut conn = Connection::open_in_memory().unwrap();
         crate::database::migrations::run_migrations(&mut conn).unwrap();
         conn.execute_batch("INSERT INTO sources(id,browser,profile,source_type,history_path) VALUES(1,'chrome','Default','sqlite','synthetic'),(2,'firefox','Default','sqlite','synthetic');
@@ -3436,12 +3838,14 @@ mod tests {
             let source = if url == 2 || url == 6 { 2 } else { 1 };
             conn.execute("INSERT INTO visits(id,source_id,url_id,source_visit_id,visit_time,event_hash,imported_at) VALUES(?1,?2,?3,?1,?4,?5,?4)",params![index as i64+1,source,url,time,format!("analytics-{index}")]).unwrap();
             if ![3, 4].contains(&url) && time >= start && time <= end {
-                let local = chrono::Local.timestamp_millis_opt(time).single().unwrap();
+                let local = jiff::Timestamp::from_millisecond(time)
+                    .unwrap()
+                    .to_zoned(local_zone.clone());
                 *expected_days
-                    .entry(local.format("%Y-%m-%d").to_string())
+                    .entry(local.strftime("%Y-%m-%d").to_string())
                     .or_default() += 1;
                 expected_hours[local.hour() as usize] += 1;
-                expected_week[local.weekday().num_days_from_sunday() as usize * 24
+                expected_week[local.weekday().to_sunday_zero_offset() as usize * 24
                     + local.hour() as usize] += 1;
             }
         }
@@ -3602,7 +4006,7 @@ mod tests {
             [],
         ).unwrap();
 
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         conn.execute(
             "INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 1, 101, ?1, 'hash1', ?1)",
             rusqlite::params![now - 3000],
@@ -3723,7 +4127,7 @@ mod tests {
         conn.execute("INSERT INTO urls (id, url, title, domain) VALUES (1, 'https://github.com/rust-lang/rust', 'Rust', 'github.com')", []).unwrap();
         conn.execute("INSERT INTO urls (id, url, title, domain) VALUES (2, 'https://github.com/tauri-apps/tauri', 'Tauri', 'github.com')", []).unwrap();
 
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         conn.execute("INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 1, 1, ?1, 'v1', ?1)", params![now - 2000]).unwrap();
         conn.execute("INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 2, 2, ?1, 'v2', ?1)", params![now - 1000]).unwrap();
         conn.execute("INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 1, 3, ?1, 'v3', ?1)", params![now]).unwrap();
@@ -3756,7 +4160,7 @@ mod tests {
         conn.execute("INSERT INTO urls (id, url, title, domain) VALUES (2, 'https://secret.corp/admin', 'Internal Admin', 'secret.corp')", []).unwrap();
         conn.execute("INSERT INTO urls (id, url, title, domain) VALUES (3, 'https://banking.net/my-card', 'My Banking', 'banking.net')", []).unwrap();
 
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         conn.execute("INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 1, 1, ?1, 'v1', ?1)", params![now - 2000]).unwrap();
         conn.execute("INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 2, 2, ?1, 'v2', ?1)", params![now - 1000]).unwrap();
         conn.execute("INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 3, 3, ?1, 'v3', ?1)", params![now]).unwrap();
@@ -3893,7 +4297,7 @@ mod tests {
             .unwrap();
         }
 
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let window_start = now - 100_000;
         let window_end = now + 100_000;
         let mut visit_no = 1i64;
@@ -4072,7 +4476,17 @@ mod tests {
         crate::database::migrations::run_migrations(&mut conn).unwrap();
 
         conn.execute(
+            "INSERT INTO sources (id, browser, profile, source_type, history_path) VALUES (1, 'chrome', 'Default', 'sqlite', 'synthetic')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO urls (id, url, title, domain) VALUES (1, 'https://public.example/page', 'Public', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 1, 1, 100, 'null-dom-1', 0)",
             [],
         )
         .unwrap();
@@ -4103,12 +4517,22 @@ mod tests {
         assert!(add_privacy_rule(&conn, "", "hidden").is_err());
 
         conn.execute(
+            "INSERT INTO sources (id, browser, profile, source_type, history_path) VALUES (1, 'chrome', 'Default', 'sqlite', 'synthetic')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO urls (id, url, title, domain) VALUES (1, 'https://fooXbar.example/page', 'Not a match', NULL)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO urls (id, url, title, domain) VALUES (2, 'https://foo%bar.example/page', 'Literal match', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO visits (source_id, url_id, source_visit_id, visit_time, event_hash, imported_at) VALUES (1, 1, 1, 100, 'like-1', 0), (1, 2, 2, 101, 'like-2', 0)",
             [],
         )
         .unwrap();
@@ -4144,6 +4568,11 @@ mod tests {
 
         conn.execute(
             "INSERT INTO urls(id,url,title,domain) VALUES(2,'https://public.example/rust-anchor','Rust Anchor','public.example')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO visits(id,source_id,url_id,source_visit_id,visit_time,event_hash,imported_at) VALUES(2,1,2,2,50,'pub-2',0)",
             [],
         )
         .unwrap();
@@ -4215,8 +4644,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(ai_history.items.len(), 1);
+        assert_eq!(ai_history.items.len(), 2);
         assert_eq!(ai_history.items[0].url, "https://public.example/rust-guide");
+        assert_eq!(
+            ai_history.items[1].url,
+            "https://public.example/rust-anchor"
+        );
     }
 
     #[test]
@@ -4251,7 +4684,7 @@ mod tests {
         crate::database::migrations::run_migrations(&mut conn).unwrap();
         crate::ai::topics::ensure_default_topics(&conn).unwrap();
 
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let day_ms = 86_400_000i64;
         conn.execute_batch(
             "INSERT INTO sources(id,browser,profile,source_type,history_path) VALUES(1,'chrome','Default','sqlite','synthetic');

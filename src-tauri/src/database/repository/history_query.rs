@@ -1,28 +1,41 @@
 use super::{build_rule_conditions, get_active_privacy_rules, DataScope};
-use crate::database::models::{HistoryFilter, HistoryPageResult, VisitListItem};
+use crate::database::models::{
+    HistoryFilter, HistoryFilterSource, HistoryPageResult, VisitListItem,
+};
 use crate::error::{AppError, AppResult};
-use chrono::{Local, NaiveDate, TimeZone};
+use jiff::{civil::Date, tz::TimeZone};
 #[cfg(test)]
 use rusqlite::params;
 use rusqlite::{Connection, OptionalExtension};
 
+pub(crate) fn local_date_boundary_pub(raw: &str, end: bool) -> AppResult<i64> {
+    local_date_boundary(raw, end)
+}
+
+// Resolve the first instant of a civil day, including midnight gaps/folds.
+// A whole skipped day must never select records from its successor.
+pub(super) fn day_start_ms(date: Date, zone: &TimeZone) -> Option<i64> {
+    let start = date.to_zoned(zone.clone()).ok()?.start_of_day().ok()?;
+    (start.date() == date).then(|| start.timestamp().as_millisecond())
+}
+
 fn local_date_boundary(raw: &str, end: bool) -> AppResult<i64> {
-    let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+    let date = Date::strptime("%Y-%m-%d", raw)
         .map_err(|_| AppError::Parse(format!("日期格式无效: {raw}")))?;
-    let date = if end {
-        date.succ_opt()
-            .ok_or_else(|| AppError::Parse("日期超出范围".into()))?
+    let zone = TimeZone::system();
+    let invalid = || AppError::Parse("此本地日期的边界无法解析，请选择其他日期".into());
+    let start = day_start_ms(date, &zone).ok_or_else(invalid)?;
+    let value = if end {
+        let next = date
+            .tomorrow()
+            .map_err(|_| AppError::Parse("日期超出范围".into()))?;
+        next.to_zoned(zone)
+            .map_err(|_| invalid())?
+            .timestamp()
+            .as_millisecond()
     } else {
-        date
+        start
     };
-    let midnight = date
-        .and_hms_opt(0, 0, 0)
-        .ok_or_else(|| AppError::Parse("日期超出范围".into()))?;
-    let value = Local
-        .from_local_datetime(&midnight)
-        .earliest()
-        .ok_or_else(|| AppError::Parse("此本地日期的零点不存在，请选择其他日期".into()))?
-        .timestamp_millis();
     Ok(if end { value - 1 } else { value })
 }
 
@@ -141,11 +154,26 @@ pub(crate) fn history_conditions(
             let criteria = parse_advanced_search(trimmed)?;
 
             if let Some(site) = criteria.site {
-                conditions
-                    .push("(u.domain LIKE ? ESCAPE '\\' OR u.url LIKE ? ESCAPE '\\')".to_string());
-                let pat = format!("%{}%", escape_like_literal(&site));
-                param_values.push(Box::new(pat.clone()));
-                param_values.push(Box::new(pat));
+                let norm_site = site
+                    .trim()
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('.')
+                    .to_ascii_lowercase();
+                if !norm_site.is_empty() {
+                    // Strict normalized host or dot-separated subdomain match (T31).
+                    conditions.push(
+                        "(lower(u.domain) = ? OR lower(u.domain) LIKE ? ESCAPE '\\')".to_string(),
+                    );
+                    param_values.push(Box::new(norm_site.clone()));
+                    param_values.push(Box::new(format!("%.{}", escape_like_literal(&norm_site))));
+                }
             }
 
             if let Some(br) = criteria.browser {
@@ -214,6 +242,17 @@ pub(crate) fn history_conditions(
         }
     }
 
+    // 1b. Stable source_ids filter (T31)
+    if let Some(ref source_ids) = filter.source_ids {
+        if !source_ids.is_empty() {
+            let placeholders = source_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            conditions.push(format!("v.source_id IN ({})", placeholders));
+            for &sid in source_ids {
+                param_values.push(Box::new(sid));
+            }
+        }
+    }
+
     // 2. Browsers filter
     if let Some(ref browsers) = filter.browsers {
         if !browsers.is_empty() {
@@ -274,6 +313,26 @@ pub(crate) fn history_conditions(
     );
 
     Ok((conditions, param_values))
+}
+
+pub fn list_history_filter_sources(conn: &Connection) -> AppResult<Vec<HistoryFilterSource>> {
+    let (visibility, values) = history_conditions(conn, &HistoryFilter::default())?;
+    let mut conditions = vec!["v.source_id = s.id".to_owned()];
+    conditions.extend(visibility);
+    let sql = format!(
+        "SELECT DISTINCT s.browser, s.profile FROM sources s
+         WHERE EXISTS (SELECT 1 FROM visits v JOIN urls u ON u.id = v.url_id WHERE {})
+         ORDER BY s.browser, s.profile",
+        conditions.join(" AND ")
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
+        Ok(HistoryFilterSource {
+            browser: row.get(0)?,
+            profile: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 // Share ordering with exports. Aggregate frequency once instead of counting per visit.
@@ -351,8 +410,15 @@ pub fn query_history(conn: &Connection, filter: &HistoryFilter) -> AppResult<His
              ORDER BY ranked.sort_val DESC, v.visit_time DESC, v.id DESC"
         )
     } else {
+        // Deferred wide-column fetch for timeline sorts: slice matching visit IDs first,
+        // then hydrate title/url/domain/favorites only for LIMIT + 1 rows (T31 / Q3).
         format!(
-            "SELECT v.id,v.url_id,v.visit_time,COALESCE(u.title,''),u.url,COALESCE(u.domain,''),s.browser,s.profile,v.visit_duration,v.transition,EXISTS(SELECT 1 FROM favorites f WHERE f.url_id=u.id),{sort_value} FROM visits v JOIN urls u ON v.url_id=u.id JOIN sources s ON v.source_id=s.id {join} {where_sql} ORDER BY {order} LIMIT ?{offset}"
+            "SELECT v.id,v.url_id,v.visit_time,COALESCE(u.title,''),u.url,COALESCE(u.domain,''),s.browser,s.profile,v.visit_duration,v.transition,EXISTS(SELECT 1 FROM favorites f WHERE f.url_id=u.id),{sort_value} \
+             FROM (SELECT v.id AS visit_id FROM visits v CROSS JOIN urls u ON v.url_id=u.id CROSS JOIN sources s ON v.source_id=s.id {join} {where_sql} ORDER BY {order} LIMIT ?{offset}) paged \
+             JOIN visits v ON v.id=paged.visit_id \
+             JOIN urls u ON v.url_id=u.id \
+             JOIN sources s ON v.source_id=s.id \
+             ORDER BY {order}"
         )
     };
     values.push(Box::new((limit + 1) as i64));
@@ -434,6 +500,29 @@ mod tests {
         }
         conn
     }
+    #[test]
+    fn filter_sources_require_visible_history_for_each_archived_label() {
+        let conn = fixture();
+        conn.execute_batch(
+            "INSERT INTO sources(id,browser,profile,source_type,history_path) VALUES
+             (2,'firefox','Detected Only','auto','synthetic-unbound'),
+             (3,'edge','Hidden Only','manual','synthetic-hidden'),
+             (4,'chrome','Work','manual','synthetic-duplicate');
+             UPDATE sources SET enabled = 0 WHERE browser = 'chrome';
+             INSERT INTO visits(id,source_id,url_id,source_visit_id,visit_time,event_hash,imported_at)
+             VALUES(7,3,3,1,500,'filter-hidden',0),(8,4,1,1,600,'filter-duplicate',0);",
+        )
+        .unwrap();
+        super::super::add_privacy_rule(&conn, "other.test", "hidden").unwrap();
+        assert_eq!(
+            list_history_filter_sources(&conn).unwrap(),
+            vec![HistoryFilterSource {
+                browser: "chrome".into(),
+                profile: "Work".into(),
+            }]
+        );
+    }
+
     #[test]
     fn every_sort_pages_without_gaps_duplicates_or_tie_errors() {
         let conn = fixture();
@@ -727,5 +816,25 @@ mod tests {
             );
             assert_eq!(escaped.items[0].url, "https://literal.test/100_percent");
         }
+    }
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+
+    #[test]
+    fn local_dates_follow_dst_and_do_not_alias_skipped_days() {
+        let zone = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        for (month, day, hours) in [(3, 8, 23), (11, 1, 25)] {
+            let date = jiff::civil::Date::new(2026, month, day).unwrap();
+            let start = day_start_ms(date, &zone).unwrap();
+            let next = day_start_ms(date.tomorrow().unwrap(), &zone).unwrap();
+            assert_eq!(next - start, hours * 3_600_000);
+        }
+        let apia = jiff::tz::TimeZone::get("Pacific/Apia").unwrap();
+        assert!(day_start_ms(jiff::civil::date(2011, 12, 30), &apia).is_none());
+        assert!(local_date_boundary("2025-02-29", false).is_err());
+        assert!(local_date_boundary("2024-02-29", false).is_ok());
     }
 }

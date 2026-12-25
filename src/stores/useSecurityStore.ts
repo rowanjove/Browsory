@@ -13,6 +13,7 @@ const isScreenshotPreview =
 let securityEpoch = 0;
 let activeLockEpoch: number | null = null;
 let transitionTail: Promise<void> = Promise.resolve();
+let passiveRecoveryRequest: { epoch: number; key: Promise<string> } | undefined;
 
 // FIFO dispatch is separate from response freshness. A lock requested while an
 // unlock is running must reach Rust after that unlock, rather than merely hide
@@ -154,6 +155,7 @@ export const useSecurityStore = create<SecurityStore>((set, get) => ({
       }
 
       const vaultLocked = vInfo.status !== 'unlocked';
+      const recoveryPending = vInfo.recovery_key_pending;
       const existingLockError = get().vaultLockError;
       const lockInFlight = activeLockEpoch !== null;
       const preserveFailedLockOverlay = Boolean(existingLockError && get().isLocked && !vaultLocked);
@@ -167,7 +169,7 @@ export const useSecurityStore = create<SecurityStore>((set, get) => ({
       let isLockedOut = false;
       let lockoutRemainingSecs = 0;
 
-      if (!vaultLocked) {
+      if (!vaultLocked && !recoveryPending) {
         try {
           const secState: SecurityState = await tauriApi.getSecurityState();
           if (requestEpoch !== securityEpoch) return;
@@ -185,7 +187,6 @@ export const useSecurityStore = create<SecurityStore>((set, get) => ({
       }
 
       if (requestEpoch !== securityEpoch) return;
-      const recoveryPending = vInfo.recovery_key_pending;
       const shouldLock = vaultLocked || recoveryPending || (pinEnabled && (relockIfPinEnabled || get().isUiLocked));
       const keepProtected = lockInFlight || preserveFailedLockOverlay;
 
@@ -220,9 +221,7 @@ export const useSecurityStore = create<SecurityStore>((set, get) => ({
         !get().pendingRecoveryKey
       ) {
         try {
-          const key = await vaultTransition(() => tauriApi.regeneratePassiveVaultRecoveryKey());
-          if (requestEpoch !== securityEpoch) return;
-          set({ pendingRecoveryKey: key });
+          await get().regeneratePassiveVaultRecoveryKey();
         } catch (error) {
           if (requestEpoch !== securityEpoch) return;
           set({ passiveResumeError: error instanceof Error ? error.message : String(error) });
@@ -263,10 +262,21 @@ export const useSecurityStore = create<SecurityStore>((set, get) => ({
 
   regeneratePassiveVaultRecoveryKey: async () => {
     const requestEpoch = securityEpoch;
-    const key = await vaultTransition(() => tauriApi.regeneratePassiveVaultRecoveryKey());
-    if (requestEpoch !== securityEpoch) throw new Error('保险库会话已变化，请重新确认恢复密钥');
-    set({ pendingRecoveryKey: key, passiveResumeError: null });
-    return key;
+    if (passiveRecoveryRequest?.epoch === requestEpoch) return passiveRecoveryRequest.key;
+    const key = vaultTransition(() => {
+      if (requestEpoch !== securityEpoch) throw new Error('保险库会话已变化，请重新确认恢复密钥');
+      return tauriApi.regeneratePassiveVaultRecoveryKey();
+    }).then((recoveryKey) => {
+      if (requestEpoch !== securityEpoch) throw new Error('保险库会话已变化，请重新确认恢复密钥');
+      set({ pendingRecoveryKey: recoveryKey, passiveResumeError: null });
+      return recoveryKey;
+    });
+    passiveRecoveryRequest = { epoch: requestEpoch, key };
+    try {
+      return await key;
+    } finally {
+      if (passiveRecoveryRequest?.key === key) passiveRecoveryRequest = undefined;
+    }
   },
 
   unlockVault: async (password: string) => {
@@ -577,7 +587,7 @@ export const useSecurityStore = create<SecurityStore>((set, get) => ({
       const summary = describeSyncResults(results);
       get().recordSyncResults(results);
       set({ isSyncing: false });
-      if (summary.inserted > 0 || useHistoryStore.getState().items.length === 0) {
+      if (summary.inserted > 0) {
         useHistoryStore.getState().fetchHistory(true).catch(console.error);
       }
       if (summary.allFailed) throw new Error(summary.message);

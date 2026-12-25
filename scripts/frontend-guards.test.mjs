@@ -230,3 +230,81 @@ test('native-dialog action guards cancel deferred work on close, unmount and ses
   await current.completed;
   assert.equal(writes, 1);
 });
+
+test('virtual history keyboard navigation keeps a row target across pages and clamps the last page', () => {
+  const { historyRowTarget } = loadModule('src/components/DataTable/historyRowTarget.ts');
+  let index = 0;
+  for (let i = 0; i < 8; i++) index = historyRowTarget('PageDown', index, 200, 647, 38);
+  assert.equal(index, 136);
+  assert.equal(historyRowTarget('PageUp', index, 200, 647, 38), 119);
+  assert.equal(historyRowTarget('PageDown', 96, 100, 647, 38), 99);
+  assert.equal(historyRowTarget('PageUp', 1, 100, 647, 38), 0);
+  assert.equal(historyRowTarget('ArrowDown', 1, 100, 647, 38), 2);
+  assert.equal(historyRowTarget('ArrowUp', 0, 100, 647, 38), 0);
+  assert.equal(historyRowTarget('PageDown', 0, 3, 20, 38), 1);
+  assert.equal(historyRowTarget('Enter', 0, 100, 647, 38), null);
+});
+
+test('extension popup splitUtf8Chunks respects UTF-8 byte budget without splitting surrogate pairs', () => {
+  const popupSource = readFileSync(new URL('extension/popup.js', root), 'utf8');
+  const splitMatch = popupSource.match(/function utf8CharBytes[\s\S]*?function splitUtf8Chunks[\s\S]*?\n\}/);
+  assert.ok(splitMatch, 'extension/popup.js must define utf8CharBytes and splitUtf8Chunks');
+
+  const sandbox = {};
+  vm.runInNewContext(`${splitMatch[0]}\nthis.splitUtf8Chunks = splitUtf8Chunks;`, sandbox);
+  const { splitUtf8Chunks } = sandbox;
+
+  // Mix ASCII, 3-byte CJK, and 4-byte emoji (UTF-16 surrogate pairs) across tight byte boundaries.
+  const sample = 'A中🚀B文🎉C字🌟'.repeat(50);
+  const chunks = splitUtf8Chunks(sample, 13);
+  assert.ok(chunks.length > 10);
+  const encoder = new TextEncoder();
+  for (const chunk of chunks) {
+    assert.ok(encoder.encode(chunk).length <= 13, 'each chunk must fit within maxBytes in UTF-8');
+    // No lone UTF-16 surrogates permitted
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(chunk), false);
+  }
+  assert.equal(chunks.join(''), sample);
+});
+
+test('ExportModal disables export button (not cancel button) when no columns or selection exist', () => {
+  const src = readFileSync(new URL('src/components/DataTable/ExportModal.tsx', root), 'utf8');
+  const cancelBtn = src.match(/<button\s+onClick=\{onClose\}[\s\S]*?>\s*\{t\('export\.cancel'\)\}/);
+  const exportBtn = src.match(/<button\s+onClick=\{handleExport\}[\s\S]*?>/);
+  assert.ok(cancelBtn && exportBtn);
+  assert.match(cancelBtn[0], /disabled=\{isExporting\}/);
+  assert.doesNotMatch(cancelBtn[0], /Object\.values\(columns\)/);
+  assert.match(exportBtn[0], /!Object\.values\(columns\)\.some\(Boolean\)/);
+  assert.match(exportBtn[0], /scope === 'selected' && selectedIds\.size === 0/);
+});
+
+test('CloseConfirmModal hides remember-choice and skips persistence while vault is locked', () => {
+  const src = readFileSync(new URL('src/components/Layout/CloseConfirmModal.tsx', root), 'utf8');
+  assert.match(src, /useSecurityStore\(\(s\) => !s\.isLocked && s\.vaultStatus === 'unlocked'\)/);
+  assert.match(src, /if \(!remember \|\| !canRememberChoice\) return;/);
+  assert.match(src, /\{canRememberChoice && \(/);
+});
+
+test('AIPage endpoint classifier matches Rust backend loopback-only local boundary', () => {
+  const src = readFileSync(new URL('src/pages/AI/AIPage.tsx', root), 'utf8');
+  const fnMatch = src.match(/const classifyEndpointMode = [\s\S]*?\n  \};/);
+  assert.ok(fnMatch, 'classifyEndpointMode must exist in AIPage.tsx');
+  const { outputText } = ts.transpileModule(
+    `${fnMatch[0]}\nexport { classifyEndpointMode };`,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+  );
+  const mod = { exports: {} };
+  vm.runInNewContext(outputText, { module: mod, exports: mod.exports, URL });
+  const { classifyEndpointMode } = mod.exports;
+
+  assert.equal(classifyEndpointMode('http://localhost:11434/v1').mode, 'local');
+  assert.equal(classifyEndpointMode('http://127.0.0.1:11434/v1').mode, 'local');
+  assert.equal(classifyEndpointMode('http://127.0.0.2:11434/v1').mode, 'local');
+  assert.equal(classifyEndpointMode('http://[::1]:11434/v1').mode, 'local');
+  assert.equal(classifyEndpointMode('http://192.168.1.5:11434/v1').mode, 'cloud');
+  assert.equal(classifyEndpointMode('http://10.0.0.2:11434/v1').mode, 'cloud');
+  assert.equal(classifyEndpointMode('http://172.16.0.5:11434/v1').mode, 'cloud');
+  assert.equal(classifyEndpointMode('http://ollama.local:11434/v1').mode, 'cloud');
+  assert.equal(classifyEndpointMode('https://api.openai.com/v1').mode, 'cloud');
+  assert.equal(classifyEndpointMode('').mode, 'unconfigured');
+});

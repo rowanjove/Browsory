@@ -1,4 +1,6 @@
 packages:
   - '.'
+overrides:
+  'semver@6.3.1': '6.3.2'
 allowBuilds:
   esbuild: true

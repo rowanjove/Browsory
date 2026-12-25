@@ -40,12 +40,8 @@ pub fn floats_to_bytes(floats: &[f32]) -> Vec<u8> {
 }
 
 pub fn bytes_to_floats(bytes: &[u8]) -> Vec<f32> {
-    let mut floats = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        let arr: [u8; 4] = chunk.try_into().unwrap_or([0, 0, 0, 0]);
-        floats.push(f32::from_le_bytes(arr));
-    }
-    floats
+    let (words, _) = bytes.as_chunks::<4>();
+    words.iter().copied().map(f32::from_le_bytes).collect()
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {

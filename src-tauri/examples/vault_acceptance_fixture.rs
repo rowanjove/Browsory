@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let browser = root.join("profile-local/Google/Chrome/User Data/Default/History");
     fs::create_dir_all(browser.parent().unwrap())?;
     fs::create_dir(root.join("profile-roaming"))?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     {
         let conn = Connection::open(&browser)?;
         conn.execute_batch("CREATE TABLE urls(id INTEGER PRIMARY KEY,url TEXT,title TEXT);CREATE TABLE visits(id INTEGER PRIMARY KEY,url INTEGER,visit_time INTEGER,from_visit INTEGER,transition INTEGER,visit_duration INTEGER);")?;

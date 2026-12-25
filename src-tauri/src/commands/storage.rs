@@ -1,4 +1,3 @@
-use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -194,7 +193,7 @@ pub async fn clean_storage_cache(db_state: State<'_, DbState>) -> AppResult<Stor
                         .or_else(|| file_name.strip_prefix("browsory-autosync.log."));
                     if date_suffix
                         .filter(|date| date.len() == 10)
-                        .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+                        .and_then(|date| jiff::civil::Date::strptime("%Y-%m-%d", date).ok())
                         .is_some()
                     {
                         let Ok(Some(meta)) = crate::security::fs_boundary::plain_metadata(&path)

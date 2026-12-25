@@ -21,6 +21,12 @@ pub struct DiscoveredProfile {
     pub history_size_bytes: u64,
     pub last_modified: Option<i64>,
     pub is_running: bool,
+    #[serde(default)]
+    pub collection_mode: Option<crate::database::models::SourceCollectionMode>,
+    #[serde(default)]
+    pub consent_rev: Option<i64>,
+    #[serde(default)]
+    pub needs_reconsent: bool,
 }
 
 pub trait BrowserAdapter: Send + Sync {

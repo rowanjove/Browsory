@@ -1,7 +1,7 @@
 //! Read-only access to legacy archive attachments already stored in SQLCipher.
 //! The original archive directory is never used as an authorization path.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -116,6 +116,26 @@ fn checked_hash(value: String) -> AppResult<String> {
     Ok(value)
 }
 
+fn ensure_archive_visible(conn: &Connection, page_uuid: &str) -> AppResult<()> {
+    let owner: Option<(String, String)> = conn
+        .query_row(
+            "SELECT u.url, COALESCE(u.domain, '')
+             FROM offline_archives oa
+             JOIN urls u ON oa.url_id = u.id
+             WHERE oa.page_uuid = ?1",
+            [page_uuid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((url, domain)) = owner else {
+        return Err(invalid("归档记录不存在或旧内容来源不明，已隔离访问"));
+    };
+    if crate::database::repository::is_url_hidden(conn, &domain, &url)? {
+        return Err(invalid("该归档受隐私隐藏规则保护，无法访问"));
+    }
+    Ok(())
+}
+
 fn read_content(
     conn: &Connection,
     page_uuid: &str,
@@ -124,6 +144,7 @@ fn read_content(
 ) -> AppResult<(Vec<u8>, String)> {
     validate_page_uuid(page_uuid)?;
     validate_relative_name(relative_name)?;
+    ensure_archive_visible(conn, page_uuid)?;
     let (declared_size, declared_hash): (i64, String) = conn.query_row(
         "SELECT size_bytes, sha256 FROM legacy_archive_files WHERE page_uuid=?1 AND relative_name=?2",
         [page_uuid, relative_name],
@@ -147,6 +168,7 @@ fn read_content(
 
 pub fn list(conn: &Connection, page_uuid: &str) -> AppResult<Vec<ArchiveFileInfo>> {
     validate_page_uuid(page_uuid)?;
+    ensure_archive_visible(conn, page_uuid)?;
     let mut stmt = conn.prepare(
         "SELECT relative_name, size_bytes, sha256 FROM legacy_archive_files WHERE page_uuid=?1 ORDER BY relative_name",
     )?;
@@ -275,9 +297,20 @@ mod tests {
     use rusqlite::Connection;
 
     fn fixture() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE legacy_archive_files(page_uuid TEXT,relative_name TEXT,sha256 TEXT,size_bytes INTEGER,content BLOB,PRIMARY KEY(page_uuid,relative_name));").unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::database::migrations::run_migrations(&mut conn).unwrap();
         let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        conn.execute(
+            "INSERT INTO urls(id, url, title, domain, normalized_url) VALUES(1, 'https://archive.example/page', 'Archive', 'archive.example', 'https://archive.example/page')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO offline_archives(url_id, page_uuid, title, domain, archive_level, relative_path, has_markdown, has_snapshot_html, has_screenshot, size_bytes, archived_at)
+             VALUES(1, ?1, 'Archive', 'archive.example', 'full', '', 1, 0, 1, 64, 1700000000000)",
+            [uuid],
+        )
+        .unwrap();
         let bytes: &[u8] = &[
             0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,

@@ -12,7 +12,7 @@ export const mockProfiles: DiscoveredProfile[] = [
     source_id: 1,
     browser: 'chrome',
     profile_id: 'Default',
-    profile_name: '个人工作 (Default)',
+    profile_name: 'Work',
     history_path: 'C:\\Users\\MockUser\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\History',
     history_size_bytes: 14589000,
     last_modified: Date.now() - 3600000,
@@ -22,7 +22,7 @@ export const mockProfiles: DiscoveredProfile[] = [
     source_id: 2,
     browser: 'edge',
     profile_id: 'Default',
-    profile_name: '日常浏览 (Profile 1)',
+    profile_name: 'Personal',
     history_path: 'C:\\Users\\MockUser\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\History',
     history_size_bytes: 8420000,
     last_modified: Date.now() - 7200000,
@@ -32,7 +32,7 @@ export const mockProfiles: DiscoveredProfile[] = [
     source_id: 3,
     browser: 'brave',
     profile_id: 'Default',
-    profile_name: '开发测试 (Default)',
+    profile_name: 'Development',
     history_path: 'C:\\Users\\MockUser\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Default\\History',
     history_size_bytes: 5120000,
     last_modified: Date.now() - 14400000,
@@ -191,7 +191,7 @@ export const mockAnalytics: AnalyticsSummary = {
 };
 
 export const mockAppInfo: AppInfo = {
-  version: '0.2.0',
+  version: '0.3.0',
   is_portable: false,
   app_dir: 'C:\\Users\\MockUser\\AppData\\Local\\com.browsory.desktop',
   db_path: 'C:\\Users\\MockUser\\AppData\\Local\\com.browsory.desktop\\browsory.db',

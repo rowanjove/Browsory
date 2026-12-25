@@ -174,7 +174,7 @@ pub fn ensure_default_topics(conn: &Connection) -> AppResult<()> {
         }
     }
 
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let mut stmt = conn.prepare_cached(
         "INSERT OR IGNORE INTO topics (name, category, icon, color, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
     )?;
@@ -243,7 +243,9 @@ pub fn auto_tag_unclassified_urls(conn: &Connection, limit: usize) -> AppResult<
         SELECT u.id, u.url, u.title, u.domain
         FROM urls u
         LEFT JOIN url_topics ut ON u.id = ut.url_id
-        WHERE ut.url_id IS NULL {hidden_clause}
+        WHERE ut.url_id IS NULL
+          AND EXISTS (SELECT 1 FROM visits v WHERE v.url_id = u.id)
+          {hidden_clause}
         ORDER BY u.id DESC
         LIMIT ?
         "#

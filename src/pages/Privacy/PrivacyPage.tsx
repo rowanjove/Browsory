@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../stores/useAppStore';
 import { useSecurityStore } from '../../stores/useSecurityStore';
+import { useHistoryStore } from '../../stores/useHistoryStore';
 import { tauriApi } from '../../services/tauri';
 import { PrivacyRule } from '../../types';
 import { createRequestSequence } from '../../services/requestSequence';
@@ -67,6 +68,12 @@ export const PrivacyPage: React.FC = () => {
     };
   }, []);
 
+  const invalidateHistoryViews = () => {
+    const historyState = useHistoryStore.getState();
+    historyState.invalidateForPolicyChange();
+    void historyState.fetchHistory(true);
+  };
+
   const handleAddRule = async () => {
     if (!newPattern.trim()) {
       showToast(ui('请输入要屏蔽的域名或路径规则', 'Enter a domain or path rule to block'), 'error');
@@ -78,6 +85,7 @@ export const PrivacyPage: React.FC = () => {
       showToast(ui('隐私保护规则已添加', 'Privacy rule added'), 'success');
       setNewPattern('');
       fetchRules();
+      invalidateHistoryViews();
     } catch {
       showToast(ui('添加规则失败', 'Failed to add rule'), 'error');
     } finally {
@@ -90,6 +98,7 @@ export const PrivacyPage: React.FC = () => {
     try {
       await tauriApi.togglePrivacyRule(id, !currentEnabled);
       fetchRules();
+      invalidateHistoryViews();
     } catch (err) {
       showToast(
         typeof err === 'string' ? err : ui('更改规则失败，原设置未更新', 'Unable to change the rule. Its previous setting is retained.'),
@@ -111,6 +120,7 @@ export const PrivacyPage: React.FC = () => {
       await tauriApi.deletePrivacyRule(id);
       showToast(ui('已移除该隐私规则', 'Privacy rule removed'), 'success');
       fetchRules();
+      invalidateHistoryViews();
     } catch (err) {
       showToast(typeof err === 'string' ? err : ui('删除规则失败，请重试', 'Unable to delete the rule. Please retry.'), 'error');
     } finally {
@@ -187,7 +197,7 @@ export const PrivacyPage: React.FC = () => {
               type="button"
               onClick={() => setRulesExpanded((prev) => !prev)}
               aria-expanded={rulesExpanded}
-              className="flex-1 flex items-center justify-between gap-3 text-left cursor-pointer"
+              className="min-w-0 flex-1 flex items-center justify-between gap-3 text-left cursor-pointer"
             >
               <div className="flex items-center gap-3 min-w-0">
                 <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/40 shrink-0">
@@ -202,7 +212,7 @@ export const PrivacyPage: React.FC = () => {
                       {ui(`${rules.length} 条规则`, `${rules.length} rules`)}
                     </span>
                   </div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                  <p className="text-xs leading-5 text-slate-600 dark:text-slate-400 mt-0.5">
                     {t('privacy.rulesDescription')}
                   </p>
                 </div>
@@ -237,6 +247,7 @@ export const PrivacyPage: React.FC = () => {
                   </p>
                   <input
                     type="text"
+                    aria-label={ui('匹配模式、域名或路径关键字', 'Pattern, domain or path keyword')}
                     value={newPattern}
                     onChange={(e) => setNewPattern(e.target.value)}
                     placeholder={ui('例如: mail.google.com 或 bank 或 localhost', 'e.g. mail.google.com, bank, or localhost')}
@@ -249,6 +260,7 @@ export const PrivacyPage: React.FC = () => {
                     {ui('保护级别', 'Protection level')}
                   </label>
                   <select
+                    aria-label={ui('保护级别', 'Protection level')}
                     value={newRuleType}
                     onChange={(e) => setNewRuleType(e.target.value as 'private' | 'hidden')}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 focus:outline-hidden focus:ring-1 focus:ring-blue-500"

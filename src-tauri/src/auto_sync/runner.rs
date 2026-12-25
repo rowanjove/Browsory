@@ -1,4 +1,3 @@
-use chrono::Utc;
 use rusqlite::Connection;
 use std::path::Path;
 use std::time::Instant;
@@ -160,13 +159,12 @@ pub fn execute_auto_sync_headless(
     trigger: SyncTriggerType,
     force: bool,
 ) -> AppResult<HeadlessRunOutcome> {
-    let now_ms = Utc::now().timestamp_millis();
-    let _ = repository::mark_stale_running_runs(conn, now_ms);
-
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let cfg = repository::get_auto_sync_config(conn)?;
-    if !cfg.enabled && !force {
+    if !cfg.enabled {
         return Ok(HeadlessRunOutcome::SkippedDisabled);
     }
+    let _ = repository::mark_stale_running_runs(conn, now_ms);
     if !force
         && trigger == SyncTriggerType::Scheduled
         && cfg.next_run_at.is_some_and(|next| now_ms < next - 300_000)
@@ -184,34 +182,42 @@ pub fn execute_auto_sync_headless(
     let run_id =
         repository::create_auto_sync_run(conn, &run_uuid, trigger.as_str(), now_ms, bound_count)?;
 
-    let results =
-        match batch_sync::sync_all_with_conn(conn, temp_dir, trigger.as_str(), Some(run_id), 3) {
-            Ok(r) => r,
-            Err(err) => {
-                let finished_at = Utc::now().timestamp_millis();
-                let duration_ms = started.elapsed().as_millis() as u64;
-                let msg = crate::diagnostics::sanitize_log_text(&err.to_string());
-                let _ = repository::finish_auto_sync_run(
-                    conn,
-                    run_id,
-                    finished_at,
-                    "failed",
-                    bound_count,
-                    0,
-                    0,
-                    bound_count,
-                    0,
-                    0,
-                    0,
-                    duration_ms,
-                    Some(&msg),
-                    &[],
-                );
-                return Err(err);
-            }
-        };
+    // Exit gracefully 5 minutes before Windows Task Scheduler's PT30M hard kill limit (T22 / Q3).
+    const HEADLESS_EXECUTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(25 * 60);
+    let results = match batch_sync::sync_all_with_conn_budget(
+        conn,
+        temp_dir,
+        trigger.as_str(),
+        Some(run_id),
+        3,
+        Some(HEADLESS_EXECUTION_BUDGET),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            let finished_at = jiff::Timestamp::now().as_millisecond();
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let msg = crate::diagnostics::sanitize_log_text(&err.to_string());
+            let _ = repository::finish_auto_sync_run(
+                conn,
+                run_id,
+                finished_at,
+                "failed",
+                bound_count,
+                0,
+                0,
+                bound_count,
+                0,
+                0,
+                0,
+                duration_ms,
+                Some(&msg),
+                &[],
+            );
+            return Err(err);
+        }
+    };
 
-    let finished_at = Utc::now().timestamp_millis();
+    let finished_at = jiff::Timestamp::now().as_millisecond();
     let duration_ms = started.elapsed().as_millis() as u64;
     let agg = aggregate_results(&results);
 
@@ -327,10 +333,13 @@ pub fn execute_auto_sync_in_app(
         }
     };
 
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let (bound_count, run_id, run_uuid) = operation.with_conn(|conn| {
         let _ = repository::mark_stale_running_runs(conn, now_ms);
-        let bound_count = repository::count_bound_enabled_sources(conn)?;
+        let bound_count = repository::list_sources(conn)?
+            .into_iter()
+            .filter(|source| source.allows(crate::database::models::CollectionPurpose::InAppAuto))
+            .count() as u32;
         let run_uuid = Uuid::new_v4().to_string();
         let run_id = repository::create_auto_sync_run(
             conn,
@@ -352,7 +361,7 @@ pub fn execute_auto_sync_in_app(
     ) {
         Ok(r) => r,
         Err(err) => {
-            let finished_at = Utc::now().timestamp_millis();
+            let finished_at = jiff::Timestamp::now().as_millisecond();
             let duration_ms = started.elapsed().as_millis() as u64;
             let msg = crate::diagnostics::sanitize_log_text(&err.to_string());
             let _ = operation.with_conn(|conn| {
@@ -377,7 +386,7 @@ pub fn execute_auto_sync_in_app(
         }
     };
 
-    let finished_at = Utc::now().timestamp_millis();
+    let finished_at = jiff::Timestamp::now().as_millisecond();
     let duration_ms = started.elapsed().as_millis() as u64;
     let agg = aggregate_results(&results);
 
@@ -474,23 +483,57 @@ pub fn execute_auto_sync_in_app(
     })
 }
 
+/// Reconcile a persisted withdrawal while the caller holds the task update guard.
+/// Returns `Ok(true)` when task cleanup succeeded and the pending flag was cleared.
+pub(crate) fn cleanup_disabled_task(
+    operation: &VaultOperation,
+    task_name: &str,
+) -> AppResult<bool> {
+    operation.check()?;
+    if let Err(error) = scheduler::delete_task(task_name) {
+        warn!(
+            "Scheduled collection is disabled; task cleanup is pending: {}",
+            crate::diagnostics::sanitize_log_text(&error.to_string())
+        );
+        return Ok(false);
+    }
+    operation.with_conn(|conn| {
+        repository::set_setting(conn, repository::KEY_AUTO_SYNC_CLEANUP_PENDING, "0")
+    })?;
+    Ok(true)
+}
+
 /// Called after GUI vault unlock to reconcile moved/upgraded EXE paths in Task Scheduler
 /// and determine whether a missed or failed scheduled run needs catch-up.
 pub fn reconcile_and_check_due_on_startup(
     db: &DbState,
     operation: &VaultOperation,
 ) -> AppResult<bool> {
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let _task_update = scheduler::task_update_guard()?;
-    let (cfg, instance_id, last_run) = operation.with_conn(|conn| {
+    let (cfg, instance_id, last_run, cleanup_pending) = operation.with_conn(|conn| {
         let _ = repository::mark_stale_running_runs(conn, now_ms);
         let cfg = repository::get_auto_sync_config(conn)?;
         let id = repository::get_or_create_auto_sync_instance_id(conn)?;
         let latest = repository::list_auto_sync_runs(conn, 1)?.into_iter().next();
-        Ok((cfg, id, latest))
+        let cleanup_pending = repository::auto_sync_cleanup_pending(conn)?;
+        Ok((cfg, id, latest, cleanup_pending))
     })?;
 
     if !cfg.enabled {
+        if cleanup_pending {
+            if let Ok(exe) = std::env::current_exe() {
+                let is_portable = exe
+                    .parent()
+                    .is_some_and(crate::database::connection::is_portable_install);
+                if cleanup_disabled_task(
+                    operation,
+                    &scheduler::task_name(is_portable, &instance_id),
+                )? {
+                    crate::history::watcher::emit_app_event("browsory://auto-sync-updated");
+                }
+            }
+        }
         return Ok(false);
     }
 
@@ -538,7 +581,7 @@ pub fn check_due_during_tray(db: &DbState) -> bool {
     let Ok(op) = db.begin_operation() else {
         return false;
     };
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let due = op
         .with_conn(|conn| {
             let cfg = repository::get_auto_sync_config(conn)?;
@@ -591,7 +634,7 @@ mod tests {
         browser_conn
             .query_row("PRAGMA wal_autocheckpoint=0", [], |r| r.get::<_, i64>(0))
             .unwrap();
-        let t1 = Utc::now().timestamp_millis() - 10_000;
+        let t1 = jiff::Timestamp::now().as_millisecond() - 10_000;
         browser_conn
             .execute_batch(&format!(
                 "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT);
@@ -612,30 +655,49 @@ mod tests {
             &history_path.to_string_lossy(),
         )
         .unwrap();
-
-        let fake_exe = root.join("Browsory.exe");
-        // 1. Disabled & not forced -> SkippedDisabled
-        let skipped = execute_auto_sync_headless(
-            &mut archive,
-            &app_dir,
-            &temp_dir,
-            &fake_exe,
-            false,
-            SyncTriggerType::Scheduled,
+        repository::set_source_consent(
+            &archive,
+            s1.id,
+            crate::database::models::SourceCollectionMode::Headless,
             false,
         )
         .unwrap();
-        assert!(matches!(skipped, HeadlessRunOutcome::SkippedDisabled));
+
+        // An empty executable path exercises the runner without registering a Windows task.
+        let no_scheduler = Path::new("");
+        for force in [false, true] {
+            let skipped = execute_auto_sync_headless(
+                &mut archive,
+                &app_dir,
+                &temp_dir,
+                no_scheduler,
+                false,
+                SyncTriggerType::Scheduled,
+                force,
+            )
+            .unwrap();
+            assert!(matches!(skipped, HeadlessRunOutcome::SkippedDisabled));
+        }
+        assert_eq!(
+            archive
+                .query_row("SELECT COUNT(*) FROM visits", [], |row| row
+                    .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert!(repository::list_auto_sync_runs(&archive, 1)
+            .unwrap()
+            .is_empty());
 
         // 2. Enable with next_run_at in future -> SkippedNotDue unless forced
-        let now = Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         repository::set_auto_sync_config(&archive, true, 30, Some(now + 10 * MILLIS_PER_DAY))
             .unwrap();
         let not_due = execute_auto_sync_headless(
             &mut archive,
             &app_dir,
             &temp_dir,
-            &fake_exe,
+            no_scheduler,
             false,
             SyncTriggerType::Scheduled,
             false,
@@ -648,7 +710,7 @@ mod tests {
             &mut archive,
             &app_dir,
             &temp_dir,
-            &fake_exe,
+            no_scheduler,
             false,
             SyncTriggerType::Scheduled,
             true,
@@ -663,7 +725,7 @@ mod tests {
         }
 
         // 4. Add a second visit in WAL and run incremental sync -> archives only +1 new visit
-        let t2 = Utc::now().timestamp_millis();
+        let t2 = jiff::Timestamp::now().as_millisecond();
         browser_conn
             .execute(
                 "INSERT INTO urls VALUES(2, 'https://auto-sync-two.test/', 'Page Two')",
@@ -681,7 +743,7 @@ mod tests {
             &mut archive,
             &app_dir,
             &temp_dir,
-            &fake_exe,
+            no_scheduler,
             false,
             SyncTriggerType::Scheduled,
             true,
@@ -700,12 +762,19 @@ mod tests {
         browser_conn
             .execute_batch("DELETE FROM visits; DELETE FROM urls;")
             .unwrap();
-        let _s2 = repository::get_or_create_source(
+        let s2 = repository::get_or_create_source(
             &archive,
             "edge",
             "Missing",
             "auto",
             &missing_path.to_string_lossy(),
+        )
+        .unwrap();
+        repository::set_source_consent(
+            &archive,
+            s2.id,
+            crate::database::models::SourceCollectionMode::Headless,
+            false,
         )
         .unwrap();
         // Force s1 mtime check to re-read by resetting last_sync_at slightly behind
@@ -719,7 +788,7 @@ mod tests {
             &mut archive,
             &app_dir,
             &temp_dir,
-            &fake_exe,
+            no_scheduler,
             false,
             SyncTriggerType::Scheduled,
             true,
@@ -753,6 +822,8 @@ mod tests {
             duplicate_count: 0,
             failed_count: 0,
             duration_ms: 5,
+            excluded_count: 0,
+            quarantined_count: 0,
             status: SourceSyncStatus::Failed,
             error: Some("读取大体积浏览器历史库期间源文件发生变更，请稍后重试".into()),
         }]);
@@ -781,6 +852,8 @@ mod tests {
             duplicate_count: 0,
             failed_count: 0,
             duration_ms: 1,
+            excluded_count: 0,
+            quarantined_count: 0,
             status: SourceSyncStatus::Failed,
             error: Some("源文件不存在".into()),
         }]);

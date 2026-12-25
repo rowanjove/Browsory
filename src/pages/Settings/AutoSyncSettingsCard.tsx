@@ -116,6 +116,10 @@ export const AutoSyncSettingsCard: React.FC = () => {
     try {
       const updated = await tauriApi.updateAutoSyncConfig(nextEnabled, status.interval_days);
       setStatus(updated);
+      if (updated.scheduler_status === 'cleanup_pending') {
+        showToast(ui('计划采集已关闭，Windows 计划任务待清理', 'Scheduled collection is off. Task cleanup is pending.'), 'warning');
+        return;
+      }
       showToast(
         nextEnabled
           ? ui(
@@ -183,10 +187,18 @@ export const AutoSyncSettingsCard: React.FC = () => {
       } else if (run.status === 'partial_success') {
         showToast(
           ui(
-            `同步部分完成：新增 ${run.total_inserted} 条，${run.sources_failed} 个源失败`,
-            `Partially synced: ${run.total_inserted} inserted, ${run.sources_failed} source(s) failed`,
+            `同步部分完成：新增 ${run.total_inserted} 条，${run.sources_failed} 个源失败，${run.sources_skipped} 个源跳过`,
+            `Partially synced: ${run.total_inserted} inserted, ${run.sources_failed} failed, ${run.sources_skipped} skipped`,
           ),
           'warning',
+        );
+      } else if (run.status === 'skipped') {
+        showToast(
+          ui(
+            `本次未执行采集（${run.sources_skipped} 个来源已跳过或无可采集的已授权来源）`,
+            `Run skipped (${run.sources_skipped} source(s) skipped or no authorized sources eligible)`,
+          ),
+          'info',
         );
       } else {
         showToast(
@@ -213,7 +225,16 @@ export const AutoSyncSettingsCard: React.FC = () => {
     try {
       const updated = await tauriApi.repairAutoSyncTask();
       setStatus(updated);
-      showToast(ui('Windows 计划任务已修复并重新注册', 'Windows scheduled task repaired'), 'success');
+      if (updated.scheduler_status === 'cleanup_pending') {
+        showToast(ui('仍无法清理 Windows 计划任务，计划采集保持关闭', 'Task cleanup failed. Scheduled collection remains off.'), 'warning');
+      } else {
+        showToast(
+          updated.enabled
+            ? ui('Windows 计划任务已修复', 'Windows scheduled task repaired')
+            : ui('已清理 Windows 计划任务', 'Windows scheduled task removed'),
+          'success',
+        );
+      }
     } catch (err: any) {
       showToast(
         typeof err === 'string' ? err : err?.message || ui('修复计划任务失败', 'Failed to repair scheduled task'),
@@ -262,6 +283,8 @@ export const AutoSyncSettingsCard: React.FC = () => {
         return { text: ui('任务计划 · 正常', 'Task Scheduler · OK'), tone: 'ok' as const };
       case 'disabled':
         return { text: ui('未启用调度', 'Disabled'), tone: 'neutral' as const };
+      case 'cleanup_pending':
+        return { text: ui('计划任务待清理', 'Task cleanup pending'), tone: 'warn' as const };
       case 'missing':
         return { text: ui('计划任务缺失', 'Task missing'), tone: 'warn' as const };
       case 'outdated_path':
@@ -273,11 +296,13 @@ export const AutoSyncSettingsCard: React.FC = () => {
     }
   };
 
-  const needsRepair =
+  const cleanupPending = status?.scheduler_status === 'cleanup_pending';
+  const needsRepair = cleanupPending || (
     status?.enabled &&
     (status.scheduler_status === 'missing' ||
       status.scheduler_status === 'outdated_path' ||
-      status.scheduler_status === 'error');
+      status.scheduler_status === 'error')
+  );
 
   const parsedCustom = Number(customDaysInput);
   const isCustomValid = Number.isInteger(parsedCustom) && parsedCustom >= 1 && parsedCustom <= 365;
@@ -320,8 +345,8 @@ export const AutoSyncSettingsCard: React.FC = () => {
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               {ui(
-                '通过 Windows 任务计划程序在后台低优先级唤醒并增量归档已绑定浏览器历史，无需主程序常驻。',
-                'Uses Windows Task Scheduler at low priority to incrementally archive bound browsers in the background without keeping the app open.',
+                '此开关控制 Windows 任务计划程序的无头定时采集，仅处理在“数据源”页明确授权为「无头计划采集」的来源；与主程序打开时的应用内监听/手动同步相互独立。',
+                'Controls Windows Task Scheduler headless runs for sources explicitly authorized as Headless in Sources; independent from in-app watching and manual sync.',
               )}
             </p>
           </div>
@@ -449,11 +474,11 @@ export const AutoSyncSettingsCard: React.FC = () => {
           </div>
 
           <div className="p-3 rounded-xl bg-slate-50/80 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
-            <div className="text-[11px] text-slate-400">{ui('已绑定数据源', 'Bound sources')}</div>
+            <div className="text-[11px] text-slate-400">{ui('已授权无头源', 'Headless sources')}</div>
             <div className="mt-1 font-medium text-slate-800 dark:text-slate-200 flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5">
                 <Database className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                {status ? ui(`${status.bound_sources_count} 个已启用`, `${status.bound_sources_count} enabled`) : '...'}
+                {status ? ui(`${status.bound_sources_count} 个已授权`, `${status.bound_sources_count} authorized`) : '...'}
               </span>
               {status && status.bound_sources_count === 0 && (
                 <button
@@ -461,7 +486,7 @@ export const AutoSyncSettingsCard: React.FC = () => {
                   onClick={() => setCurrentTab('sources')}
                   className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                 >
-                  {ui('去绑定', 'Bind')}
+                  {ui('去授权', 'Configure')}
                 </button>
               )}
             </div>
@@ -508,8 +533,8 @@ export const AutoSyncSettingsCard: React.FC = () => {
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
             <span>
               {ui(
-                '当前保险库尚未绑定本机 DPAPI 自动解封或恢复密钥未确认，关闭主程序后无法后台自动解锁；请确认恢复密钥并重新解锁一次以启用无头后台归档。',
-                'This vault has not enrolled Windows DPAPI auto-unseal or confirmed its recovery key yet. Background sync while closed requires DPAPI enrollment.',
+                '当前保险库为独立口令模式或恢复密钥尚未确认：为保证口令隔离，Browsory 不会将其隐式登记到本机 DPAPI，关闭主程序后无法执行无头后台归档；打开并解锁应用后仍可正常进行应用内同步。',
+                'This vault uses a separate passphrase or has not confirmed its recovery key yet. To preserve passphrase isolation, Browsory never auto-enrolls it into Windows DPAPI, so headless background runs while closed are unavailable; in-app sync still works once unlocked.',
               )}
             </span>
           </div>
@@ -528,13 +553,17 @@ export const AutoSyncSettingsCard: React.FC = () => {
           </div>
         )}
 
-        {status?.scheduler_error && (
+        {(status?.scheduler_error || cleanupPending) && (
           <div
             role="alert"
             className="p-3 rounded-xl bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2"
           >
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
-            <span className="break-all">{status.scheduler_error}</span>
+            <span className="break-all">
+              {cleanupPending
+                ? ui('计划采集已关闭。可以重试清理 Windows 计划任务。', 'Scheduled collection is off. You can retry Windows task cleanup.')
+                : status?.scheduler_error}
+            </span>
           </div>
         )}
 
@@ -563,7 +592,7 @@ export const AutoSyncSettingsCard: React.FC = () => {
                 className="px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
               >
                 {repairing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wrench className="w-3.5 h-3.5" />}
-                <span>{ui('修复计划任务', 'Repair task')}</span>
+                <span>{cleanupPending ? ui('重试清理计划任务', 'Retry task cleanup') : ui('修复计划任务', 'Repair task')}</span>
               </button>
             )}
 

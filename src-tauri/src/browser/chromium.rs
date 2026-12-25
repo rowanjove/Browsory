@@ -38,6 +38,9 @@ pub fn detect_chromium_profiles(
             history_size_bytes,
             last_modified,
             is_running,
+            collection_mode: None,
+            consent_rev: None,
+            needs_reconsent: false,
         });
     }
 
@@ -89,6 +92,9 @@ pub fn detect_chromium_profiles(
                     history_size_bytes,
                     last_modified,
                     is_running,
+                    collection_mode: None,
+                    consent_rev: None,
+                    needs_reconsent: false,
                 });
             }
         }

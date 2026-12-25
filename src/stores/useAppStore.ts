@@ -64,7 +64,7 @@ const initialTheme: Theme =
 
 const previewTab = previewParams?.get('tab');
 const initialTab: NavTab =
-  previewTab === 'history' || previewTab === 'analytics' || previewTab === 'sources' || previewTab === 'ai' || previewTab === 'privacy' || previewTab === 'settings'
+  previewTab === 'history' || previewTab === 'workspace' || previewTab === 'analytics' || previewTab === 'sources' || previewTab === 'ai' || previewTab === 'privacy' || previewTab === 'settings'
     ? (previewTab as NavTab)
     : 'home';
 
@@ -82,7 +82,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   currentTab: initialTab,
   language: initialLanguage,
   theme: initialTheme,
-  appVersion: '0.2.0',
+  appVersion: '0.3.0',
   isPortable: false,
   runningModal: {
     isOpen: false,

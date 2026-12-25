@@ -18,6 +18,7 @@ pub struct ActiveSyncInfo {
 
 pub struct SyncCoordinator {
     active: Mutex<Option<ActiveSyncInfo>>,
+    pending_recheck: Mutex<bool>,
 }
 
 pub struct SyncLease<'a> {
@@ -36,7 +37,26 @@ impl SyncCoordinator {
     pub fn new() -> Self {
         Self {
             active: Mutex::new(None),
+            pending_recheck: Mutex::new(false),
         }
+    }
+
+    /// Coalesces a burst of watcher/manual triggers into at most one follow-up recheck.
+    pub fn mark_pending_recheck(&self) {
+        if let Ok(mut pending) = self.pending_recheck.lock() {
+            *pending = true;
+        }
+    }
+
+    pub fn take_pending_recheck(&self) -> bool {
+        self.pending_recheck
+            .lock()
+            .map(|mut pending| {
+                let was = *pending;
+                *pending = false;
+                was
+            })
+            .unwrap_or(false)
     }
 
     pub fn try_acquire(&self, trigger: SyncTriggerType) -> Option<SyncLease<'_>> {
@@ -46,7 +66,7 @@ impl SyncCoordinator {
         }
         *guard = Some(ActiveSyncInfo {
             trigger,
-            started_at_ms: chrono::Utc::now().timestamp_millis(),
+            started_at_ms: jiff::Timestamp::now().as_millisecond(),
         });
         Some(SyncLease { coordinator: self })
     }
@@ -64,7 +84,7 @@ impl SyncCoordinator {
         }
         *guard = Some(ActiveSyncInfo {
             trigger,
-            started_at_ms: chrono::Utc::now().timestamp_millis(),
+            started_at_ms: jiff::Timestamp::now().as_millisecond(),
         });
         Ok(SyncLease { coordinator: self })
     }

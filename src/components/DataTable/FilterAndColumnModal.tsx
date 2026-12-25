@@ -23,6 +23,7 @@ export const FilterAndColumnModal: React.FC<Props> = ({
     setSelectedBrowsers,
     selectedProfiles,
     setSelectedProfiles,
+    resetSourceFilters,
     columns,
     toggleColumn,
   } = useHistoryStore();
@@ -41,11 +42,6 @@ export const FilterAndColumnModal: React.FC<Props> = ({
     { key: 'profile', label: t('history.columns.profile') },
     { key: 'duration', label: t('history.columns.duration') },
   ];
-
-  const handleResetFilters = () => {
-    setSelectedBrowsers([]);
-    setSelectedProfiles([]);
-  };
 
   const isAllBrowsers = selectedBrowsers.length === 0;
   const isAllProfiles = selectedProfiles.length === 0;
@@ -240,7 +236,7 @@ export const FilterAndColumnModal: React.FC<Props> = ({
         <div className="flex items-center justify-between px-4 py-3 border-t border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/50">
           <button
             type="button"
-            onClick={handleResetFilters}
+            onClick={resetSourceFilters}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition"
           >
             <RotateCcw className="w-3.5 h-3.5" />

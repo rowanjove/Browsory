@@ -1,3 +1,5 @@
+import { openWebPage } from '../../services/openWebPage';
+import { tauriApi } from '../../services/tauri';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
@@ -12,7 +14,6 @@ import {
   Search,
   Loader2,
 } from 'lucide-react';
-import { tauriApi } from '../../services/tauri';
 import { DomainDetail, PathTreeNode } from '../../types';
 import { useHistoryStore } from '../../stores/useHistoryStore';
 import { useAppStore } from '../../stores/useAppStore';
@@ -84,7 +85,7 @@ export const DomainDetailModal: React.FC<DomainDetailModalProps> = ({
   startTime,
   endTime,
 }) => {
-  const { setSearch } = useHistoryStore();
+  const searchArchive = useHistoryStore(state => state.searchArchive);
   const { setCurrentTab, t, language } = useAppStore();
 
   const [detail, setDetail] = useState<DomainDetail | null>(null);
@@ -121,7 +122,7 @@ export const DomainDetailModal: React.FC<DomainDetailModalProps> = ({
   if (!domain) return null;
 
   const handleSearchSite = () => {
-    setSearch(`site:${domain}`);
+    searchArchive(`site:${domain}`);
     setCurrentTab('history');
     onClose();
   };
@@ -314,17 +315,12 @@ export const DomainDetailModal: React.FC<DomainDetailModalProps> = ({
                             <div className="font-medium text-slate-800 dark:text-slate-200 truncate text-xs">
                               {u.title || (language === 'en-US' ? '(Untitled)' : '(无标题)')}
                             </div>
-                            <a
-                              href={u.url}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                tauriApi.openExternalUrl(u.url);
-                              }}
+                            <button type="button" onClick={() => openWebPage(u.url)}
                               className="text-[11px] text-blue-500 dark:text-blue-400 hover:underline truncate flex items-center gap-1 font-mono"
                             >
                               <span className="truncate">{u.url}</span>
                               <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-0 group-hover:opacity-100 transition" />
-                            </a>
+                            </button>
                           </div>
 
                           <div className="flex items-center gap-4 shrink-0 text-[11px] text-slate-400">

@@ -19,6 +19,18 @@ pub struct DbState {
 }
 
 impl DbState {
+    pub fn from_vault(vault: Arc<VaultManager>, app_dir: PathBuf) -> Self {
+        let temp_dir = app_dir.join("temp");
+        let logs_dir = app_dir.join("logs");
+        Self {
+            _directory_lock: None,
+            vault,
+            app_dir,
+            temp_dir,
+            logs_dir,
+        }
+    }
+
     pub fn with_conn<F, R>(&self, f: F) -> AppResult<R>
     where
         F: FnOnce(&rusqlite::Connection) -> AppResult<R>,
@@ -108,7 +120,7 @@ fn initialize_at(
     let directory_lock = Arc::new(DataDirectoryLock::acquire(&app_dir)?);
     crate::history::record_spool::cleanup_orphans(&app_dir, &directory_lock);
     import_legacy_if_absent(&app_dir, legacy)?;
-    info!("Initializing archive vault manager at: {:?}", app_dir);
+    info!("Initializing archive vault manager");
 
     // Sanitize any leftover orphan snapshots from prior sessions
     let (cleaned_count, freed_bytes) =
@@ -131,7 +143,7 @@ fn initialize_at(
     );
 
     // Passive DPAPI vaults auto-initialize/unlock unless a 4-digit UI PIN is enabled.
-    // Legacy passphrase-only vaults remain Locked until unlocked once to enroll DPAPI.
+    // Passphrase-only vaults remain locked pending their own credential.
 
     Ok(DbState {
         _directory_lock: Some(directory_lock),

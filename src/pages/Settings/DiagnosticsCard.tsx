@@ -12,9 +12,10 @@ import {
   Cpu,
   ChevronDown,
   ChevronUp,
+  Eye,
 } from 'lucide-react';
 import { tauriApi } from '../../services/tauri';
-import { DiagnosticsInfo } from '../../types';
+import { DiagnosticsBundlePreview, DiagnosticsInfo } from '../../types';
 import { useAppStore } from '../../stores/useAppStore';
 
 export const DiagnosticsCard: React.FC = () => {
@@ -23,6 +24,9 @@ export const DiagnosticsCard: React.FC = () => {
 
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const [includeLogs, setIncludeLogs] = useState(false);
+  const [bundlePreview, setBundlePreview] = useState<DiagnosticsBundlePreview | null>(null);
   const [sourcesExpanded, setSourcesExpanded] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
 
@@ -42,10 +46,22 @@ export const DiagnosticsCard: React.FC = () => {
     fetchDiagnostics();
   }, []);
 
+  const handlePreviewBundle = async (nextIncludeLogs = includeLogs) => {
+    setPreviewing(true);
+    try {
+      const preview = await tauriApi.previewDiagnosticsBundle(nextIncludeLogs);
+      setBundlePreview(preview);
+    } catch (err: any) {
+      showToast(ui('生成支持包预览失败: ', 'Failed to preview diagnostics bundle: ') + (err?.message || err), 'error');
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
   const handleExportBundle = async () => {
     setExporting(true);
     try {
-      const zipPath = await tauriApi.exportDiagnosticsBundle();
+      const zipPath = await tauriApi.exportDiagnosticsBundle(undefined, includeLogs);
       showToast(ui(`诊断包已成功导出 (已脱敏): ${zipPath}`, `Sanitized diagnostics bundle exported: ${zipPath}`), 'success');
     } catch (err: any) {
       showToast(ui('导出诊断包失败: ', 'Failed to export diagnostics bundle: ') + (err?.message || err), 'error');
@@ -97,12 +113,21 @@ export const DiagnosticsCard: React.FC = () => {
           </button>
           <button
             type="button"
+            onClick={() => void handlePreviewBundle(includeLogs)}
+            disabled={previewing || !diagnostics}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg border border-slate-200 dark:border-slate-600 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            {previewing ? ui('预览中...', 'Previewing...') : ui('预览支持包', 'Preview bundle')}
+          </button>
+          <button
+            type="button"
             onClick={handleExportBundle}
             disabled={exporting || !diagnostics}
             className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium shadow-sm transition-colors cursor-pointer disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5" />
-            {exporting ? ui('正在打包脱敏中...', 'Exporting...') : ui('导出脱敏诊断包 (.zip)', 'Export diagnostics (.zip)')}
+            {exporting ? ui('正在打包脱敏中...', 'Exporting...') : ui('导出脱敏支持包 (.zip)', 'Export support bundle (.zip)')}
           </button>
         </div>
       </div>
@@ -247,15 +272,75 @@ export const DiagnosticsCard: React.FC = () => {
             )}
           </div>
 
+          {/* Export options & Pre-export preview */}
+          <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/40 space-y-2.5">
+            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeLogs}
+                disabled={previewing || exporting}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setIncludeLogs(checked);
+                  if (bundlePreview) {
+                    void handlePreviewBundle(checked);
+                  }
+                }}
+              />
+              <span>
+                {ui(
+                  '可选附带脱敏运行日志片段（默认关闭；自动剥离路径、非 HTTP 标识、邮箱、短 PIN 与凭据）',
+                  'Optionally include redacted runtime log tail (off by default; strips paths, URIs, emails, PINs, and tokens)'
+                )}
+              </span>
+            </label>
+
+            {bundlePreview && (
+              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-700">
+                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>
+                    {ui(
+                      `支持包预览 (${bundlePreview.files.length} 个文件，预计 ${formatBytes(bundlePreview.estimated_bytes)} / 上限 ${formatBytes(bundlePreview.max_bytes)})`,
+                      `Bundle preview (${bundlePreview.files.length} files, ~${formatBytes(bundlePreview.estimated_bytes)} / max ${formatBytes(bundlePreview.max_bytes)})`
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setBundlePreview(null)}
+                    className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                  >
+                    {ui('收起预览', 'Hide preview')}
+                  </button>
+                </div>
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                  {bundlePreview.files.map((file) => (
+                    <div
+                      key={file.name}
+                      className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/60 p-2"
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-300 mb-1">
+                        <span>{file.name}</span>
+                        <span>{formatBytes(file.size_bytes)}</span>
+                      </div>
+                      <pre className="text-[10px] font-mono text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-all max-h-28 overflow-y-auto">
+                        {file.content || ui('(空)', '(empty)')}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Privacy Disclaimer Banner */}
           <div className="flex items-start gap-2.5 p-3 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/50 rounded-lg text-xs text-emerald-800 dark:text-emerald-300">
             <ShieldCheck className="w-4 h-4 flex-shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
             <div>
-              <p className="font-medium">{ui('零浏览历史诊断导出承诺', 'Zero-history diagnostics guarantee')}</p>
+              <p className="font-medium">{ui('白名单支持包边界说明', 'Whitelisted support bundle boundary')}</p>
               <p className="text-xs opacity-90 mt-0.5">
                 {ui(
-                  '诊断包仅提取系统配置、数据库统计指标与脱敏运行日志，不包含任何真实浏览历史、URL、网页标题、搜索词、API Key 或 PIN 密钥。',
-                  'Exports only environment metadata, database counts, and redacted runtime logs—never browsing history, URLs, titles, search terms, API keys, or PINs.'
+                  '支持包默认不含原始日志文件，仅导出运行环境、桶化数据库统计与匿名浏览器来源摘要（不含 Profile 名、本机路径、URL、标题或凭据）；导出前可预览全部内容，总大小上限 5 MiB。',
+                  'Support bundles exclude raw logs by default and export only whitelisted environment metadata, bucketed DB stats, and anonymized source summaries (no profile names, local paths, URLs, titles, or credentials). Preview all contents before export; capped at 5 MiB.'
                 )}
               </p>
             </div>

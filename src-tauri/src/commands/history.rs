@@ -1,9 +1,28 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tauri::State;
 
+type AnalyticsCacheKey = (
+    u64,
+    i64,
+    i64,
+    i64,
+    Option<u32>,
+    Option<i64>,
+    Option<i64>,
+    bool,
+);
+
+fn analytics_cache() -> &'static Mutex<HashMap<AnalyticsCacheKey, AnalyticsSummary>> {
+    static CACHE: OnceLock<Mutex<HashMap<AnalyticsCacheKey, AnalyticsSummary>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 use crate::database::models::{
-    AnalyticsSummary, DomainDetail, DomainDynamics, HistoryFilter, HistoryPageResult,
-    LinkHealthStatus, OnThisDayResult, ResearchSession, ResumeSuggestion, SmartCollection,
-    TakeoutImportSummary, VisitDetail, WebMemoryAnswer, WebsiteRankingItem,
+    AnalyticsSummary, DomainDetail, DomainDynamics, ForgetCommitResult, ForgetPreview,
+    HistoryFilter, HistoryFilterSource, HistoryPageResult, LinkHealthStatus, OnThisDayResult,
+    ResearchSession, ResumeSuggestion, SmartCollection, TakeoutImportSummary, VisitDetail,
+    WebMemoryAnswer, WebsiteRankingItem,
 };
 use crate::database::repository::{
     create_smart_collection as repo_create_smart_collection,
@@ -11,10 +30,12 @@ use crate::database::repository::{
     delete_visits_checked as repo_delete_visits,
     get_analytics_summary_with_options as repo_get_analytics_summary_with_options,
     get_domain_detail as repo_get_domain_detail, get_domain_dynamics as repo_get_domain_dynamics,
-    get_on_this_day as repo_get_on_this_day, get_research_sessions as repo_get_research_sessions,
+    get_on_this_day as repo_get_on_this_day, get_privacy_policy_revision,
+    get_research_sessions as repo_get_research_sessions,
     get_research_sessions_for_ai as repo_get_research_sessions_for_ai,
     get_visit_detail as repo_get_visit_detail, get_website_ranking as repo_get_website_ranking,
-    list_smart_collections as repo_list_smart_collections, query_history, query_history_for_ai,
+    is_url_excluded_for_ai, is_url_hidden, list_smart_collections as repo_list_smart_collections,
+    query_history,
 };
 use crate::database::DbState;
 use crate::error::AppResult;
@@ -28,6 +49,22 @@ pub async fn get_history_page(
     super::blocking::run(move || {
         operation.check()?;
         let result = operation.with_read_conn(|conn| query_history(conn, &filter));
+        operation.check()?;
+        result
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn list_history_filter_sources(
+    db: State<'_, DbState>,
+) -> AppResult<Vec<HistoryFilterSource>> {
+    let operation = db.begin_operation()?;
+    super::blocking::run(move || {
+        operation.check()?;
+        let result = operation.with_read_conn(
+            crate::database::repository::history_query::list_history_filter_sources,
+        );
         operation.check()?;
         result
     })
@@ -67,6 +104,81 @@ pub async fn delete_visits(visit_ids: Vec<i64>, db: State<'_, DbState>) -> AppRe
 }
 
 #[tauri::command]
+pub async fn preview_forget(
+    url_id: i64,
+    include_variants: Option<bool>,
+    delete_retained_references: Option<bool>,
+    db: State<'_, DbState>,
+) -> AppResult<ForgetPreview> {
+    let operation = db.begin_operation()?;
+    let session_generation = operation.session_generation();
+    let include_variants = include_variants.unwrap_or(false);
+    let delete_retained_references = delete_retained_references.unwrap_or(true);
+    super::blocking::run(move || {
+        operation.check()?;
+        let result = operation.with_read_conn(|conn| {
+            crate::database::repository::deletion::preview_forget_page_with_options(
+                conn,
+                url_id,
+                include_variants,
+                delete_retained_references,
+                session_generation,
+            )
+        });
+        operation.check()?;
+        result
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn commit_forget(
+    preview_token: String,
+    expected_url_id: i64,
+    expected_include_variants: bool,
+    expected_delete_retained_references: Option<bool>,
+    db: State<'_, DbState>,
+) -> AppResult<ForgetCommitResult> {
+    let operation = db.begin_operation()?;
+    let session_generation = operation.session_generation();
+    super::blocking::run(move || {
+        operation.check()?;
+        let result = (|| {
+            let conn_arc = operation.connection()?;
+            let mut conn = conn_arc.lock()?;
+            crate::database::repository::deletion::commit_forget_page_with_options(
+                &mut conn,
+                &preview_token,
+                session_generation,
+                Some(expected_url_id),
+                Some(expected_include_variants),
+                expected_delete_retained_references,
+            )
+        })();
+        operation.check()?;
+        result
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn search_v2(
+    request: crate::search::SearchV2Request,
+    db: State<'_, DbState>,
+) -> AppResult<crate::search::SearchV2Response> {
+    let operation = db.begin_operation()?;
+    let cancelled = operation.cancellation_probe();
+    super::blocking::run(move || {
+        operation.check()?;
+        let result =
+            operation.with_read_conn(|conn| crate::search::search_v2(conn, &request, cancelled));
+        operation.check()?;
+        result
+    })
+    .await?
+}
+
+#[tauri::command]
 pub async fn get_analytics(
     days: Option<u32>,
     start_time: Option<i64>,
@@ -75,19 +187,52 @@ pub async fn get_analytics(
     db: State<'_, DbState>,
 ) -> AppResult<AnalyticsSummary> {
     let operation = db.begin_operation()?;
+    let session_gen = operation.session_generation();
+    let summary_flag = summary_only.unwrap_or(false);
     super::blocking::run(move || {
         operation.check()?;
-        let result = operation.with_read_conn(|conn| {
-            repo_get_analytics_summary_with_options(
-                conn,
-                start_time,
-                end_time,
-                days,
-                summary_only.unwrap_or(false),
-            )
-        });
+        let (policy_rev, visit_count, max_visit_id) = operation.with_read_conn(|conn| {
+            let rev = get_privacy_policy_revision(conn)?;
+            let (cnt, max_id): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM visits",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((rev, cnt, max_id))
+        })?;
+        let cache_key = (
+            session_gen,
+            policy_rev,
+            visit_count,
+            max_visit_id,
+            days,
+            start_time,
+            end_time,
+            summary_flag,
+        );
+        if let Ok(guard) = analytics_cache().lock() {
+            if let Some(cached) = guard.get(&cache_key) {
+                let mut hit = cached.clone();
+                hit.from_cache = true;
+                operation.check()?;
+                return Ok(hit);
+            }
+        }
+        let mut summary = operation.with_read_conn(|conn| {
+            repo_get_analytics_summary_with_options(conn, start_time, end_time, days, summary_flag)
+        })?;
+        summary.policy_revision = policy_rev;
+        summary.from_cache = false;
         operation.check()?;
-        result
+        if let Ok(mut guard) = analytics_cache().lock() {
+            // Keep cache strictly bounded and purge older sessions/policy revisions.
+            guard.retain(|k, _| k.0 == session_gen && k.1 == policy_rev);
+            if guard.len() >= 32 {
+                guard.clear();
+            }
+            guard.insert(cache_key, summary.clone());
+        }
+        Ok(summary)
     })
     .await?
 }
@@ -329,70 +474,27 @@ pub async fn ask_web_memory(
     question: String,
     db: State<'_, DbState>,
 ) -> Result<WebMemoryAnswer, String> {
-    let operation = db.begin_operation().map_err(|e| e.to_string())?;
-    operation.run(async {
-
-    let query = question.clone();
-    let citations = super::blocking::with_operation(&operation, move |operation| {
-        operation.with_read_conn(|conn| query_history_for_ai(conn, &query, 20))
-    }).await.map_err(|e| e.to_string())?;
-
-    if citations.is_empty() {
-        return Ok(WebMemoryAnswer {
-            answer: "在您的个人 Web 历史归档中，未能检索到与该问题直接相关的记录。请尝试更换搜索词，或确认相关历史是否已被同步/过滤。".to_string(),
-            citations: Vec::new(),
-        });
-    }
-
-    let mut context_lines = Vec::new();
-    for (idx, c) in citations.iter().enumerate() {
-        let time_str = chrono::DateTime::from_timestamp_millis(c.visit_time)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_default();
-        context_lines.push(format!(
-            "[{}] 标题: {} | 域名: {} | 时间: {} | 链接: {}",
-            idx + 1,
-            c.title,
-            c.domain,
-            time_str,
-            c.url
-        ));
-    }
-    let context_text = context_lines.join("\n");
-
-    let system_prompt = "你是一个专业严谨的本地个人 Web 记忆助手。用户正在查询其个人的网页浏览历史记录。\n\
-        请结合提供的历史访问上下文直接回答用户的问题。\n\
-        回答要求：\n\
-        1. 必须基于提供的真实历史记录，客观总结与回答，不要编造未出现过的事实；\n\
-        2. 回答中如果引用了某条记录，请标注引用序号如 [1]、[2]；\n\
-        3. 语言保持中文、简洁干练、结构清晰。";
-
-    let prompt = format!(
-        "用户提问：{}\n\n以下是从用户本地浏览器历史中检索出的相关候选网页证据：\n{}\n\n请结合以上历史证据回答用户的问题：",
-        question, context_text
-    );
-
-    let answer = crate::commands::settings::call_ai_completion(
-        crate::commands::settings::AiRequestPayload {
-            prompt,
-            system_prompt: Some(system_prompt.to_string()),
-        },
-        db,
-    )
-    .await?;
-
-    Ok(WebMemoryAnswer { answer, citations })
-
-    }).await.map_err(|e| e.to_string())?
+    // Keep the legacy IPC shape for older clients, but never assemble or send
+    // evidence outside the one-use preview flow in g5::ask_grounded_qa.
+    let _operation = db.begin_operation().map_err(|e| e.to_string())?;
+    drop(question);
+    Err("AI_PREVIEW_REQUIRED".into())
 }
 
 #[tauri::command]
 pub async fn get_resume_suggestion(db: State<'_, DbState>) -> Result<ResumeSuggestion, String> {
     let operation = db.begin_operation().map_err(|e| e.to_string())?;
+    let db_state = db.inner().clone();
     operation.run(async {
 
-    let latest_session = super::blocking::with_operation(&operation, |operation| {
-        operation.with_read_conn(|conn| Ok(repo_get_research_sessions_for_ai(conn, Some(7), 1)?.into_iter().next()))
+    let (policy_rev, latest_session) = super::blocking::with_operation(&operation, |operation| {
+        operation.with_read_conn(|conn| {
+            let rev = get_privacy_policy_revision(conn)?;
+            let item = repo_get_research_sessions_for_ai(conn, Some(7), 1)?
+                .into_iter()
+                .next();
+            Ok((rev, item))
+        })
     }).await.map_err(|e| e.to_string())?;
 
     let session = match latest_session {
@@ -402,8 +504,8 @@ pub async fn get_resume_suggestion(db: State<'_, DbState>) -> Result<ResumeSugge
         }
     };
 
-    let start_time_str = chrono::DateTime::from_timestamp_millis(session.start_time)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+    let start_time_str = jiff::Timestamp::from_millisecond(session.start_time)
+        .map(|dt| dt.strftime("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default();
 
     let duration_mins = (session.duration_secs / 60).max(1);
@@ -425,12 +527,12 @@ pub async fn get_resume_suggestion(db: State<'_, DbState>) -> Result<ResumeSugge
         session.browser
     );
 
-    let ai_text = crate::commands::settings::call_ai_completion(
-        crate::commands::settings::AiRequestPayload {
-            prompt,
-            system_prompt: Some(system_prompt.to_string()),
-        },
-        db,
+    let ai_text = crate::commands::settings::execute_ai_completion_checked(
+        prompt,
+        Some(system_prompt.to_string()),
+        policy_rev,
+        &db_state,
+        &operation,
     )
     .await?;
 
@@ -518,14 +620,37 @@ pub async fn check_link_health(
     let operation = db.begin_operation().map_err(|e| e.to_string())?;
     operation
         .run(async {
-            let url = super::blocking::with_operation(&operation, move |operation| {
+            let (url, policy_rev) = super::blocking::with_operation(&operation, move |operation| {
                 operation.with_read_conn(|conn| {
-                    conn.query_row(
-                        "SELECT url FROM urls WHERE id = ?1",
-                        rusqlite::params![url_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .map_err(Into::into)
+                    let rev = get_privacy_policy_revision(conn)?;
+                    let row: Option<(String, String, bool)> =
+                        rusqlite::OptionalExtension::optional(conn.query_row(
+                            "SELECT u.url, COALESCE(u.domain, ''),
+                                        EXISTS(SELECT 1 FROM visits v WHERE v.url_id = u.id)
+                                 FROM urls u WHERE u.id = ?1",
+                            rusqlite::params![url_id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, i64>(2)? == 1,
+                                ))
+                            },
+                        ))?;
+                    let Some((url, domain, has_visits)) = row else {
+                        return Err(crate::error::AppError::Other("未找到目标链接记录".into()));
+                    };
+                    if !has_visits {
+                        return Err(crate::error::AppError::Security(
+                            "该链接已无有效访问记录，禁止外发探测".into(),
+                        ));
+                    }
+                    if is_url_excluded_for_ai(conn, &domain, &url)? {
+                        return Err(crate::error::AppError::Security(
+                            "该链接受隐私规则或非公开协议保护，禁止外发探测".into(),
+                        ));
+                    }
+                    Ok((url, rev))
                 })
             })
             .await
@@ -533,12 +658,46 @@ pub async fn check_link_health(
 
             let (status_code, is_alive, error_message) =
                 crate::history::health::probe_url_status_for_operation(&url, &operation).await;
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             let wayback_url = crate::history::health::build_wayback_url(&url);
 
             let write_error = error_message.clone();
+            let verify_url = url.clone();
             super::blocking::with_operation(&operation, move |operation| {
                 operation.with_conn(|conn| {
+                    let current_rev = get_privacy_policy_revision(conn)?;
+                    if current_rev != policy_rev {
+                        return Err(crate::error::AppError::Security(
+                            "隐私规则或删除记录在探测期间发生变更，已放弃写入状态".into(),
+                        ));
+                    }
+                    let row: Option<(String, String, bool)> =
+                        rusqlite::OptionalExtension::optional(conn.query_row(
+                            "SELECT u.url, COALESCE(u.domain, ''),
+                                    EXISTS(SELECT 1 FROM visits v WHERE v.url_id = u.id)
+                             FROM urls u WHERE u.id = ?1",
+                            rusqlite::params![url_id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, i64>(2)? == 1,
+                                ))
+                            },
+                        ))?;
+                    let Some((current_url, current_domain, has_visits)) = row else {
+                        return Err(crate::error::AppError::Security(
+                            "目标链接在探测期间已删除，已放弃写入状态".into(),
+                        ));
+                    };
+                    if !has_visits
+                        || current_url != verify_url
+                        || is_url_excluded_for_ai(conn, &current_domain, &current_url)?
+                    {
+                        return Err(crate::error::AppError::Security(
+                            "目标链接已受隐私规则保护或失去活跃访问记录，已放弃写入状态".into(),
+                        ));
+                    }
                     conn.execute(
                         r#"
             INSERT INTO link_health (url_id, status_code, is_alive, last_checked_at, error_message)
@@ -586,7 +745,29 @@ pub async fn get_link_health(
     super::blocking::run(move || {
         operation.check().map_err(|error| error.to_string())?;
         let result = operation
-            .with_read_conn(|conn| crate::history::health::get_url_health(conn, url_id))
+            .with_read_conn(|conn| {
+                let row: Option<(String, String, bool)> =
+                    rusqlite::OptionalExtension::optional(conn.query_row(
+                        "SELECT u.url, COALESCE(u.domain, ''),
+                                EXISTS(SELECT 1 FROM visits v WHERE v.url_id = u.id)
+                         FROM urls u WHERE u.id = ?1",
+                        rusqlite::params![url_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)? == 1,
+                            ))
+                        },
+                    ))?;
+                let Some((url, domain, has_visits)) = row else {
+                    return Ok(None);
+                };
+                if !has_visits || is_url_hidden(conn, &domain, &url)? {
+                    return Ok(None);
+                }
+                crate::history::health::get_url_health(conn, url_id)
+            })
             .map_err(|e| e.to_string());
         operation.check().map_err(|e| e.to_string())?;
         result

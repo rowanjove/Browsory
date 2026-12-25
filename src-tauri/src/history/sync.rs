@@ -1,4 +1,3 @@
-use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::time::Instant;
@@ -6,14 +5,18 @@ use tracing::{error, info};
 
 use super::dedup::calculate_event_hash;
 use super::normalize::normalize_url;
-use super::parser::{read_chromium_history_snapshot, RawVisitRecord};
+use super::parser::{read_chromium_history_snapshot_dual, RawVisitRecord};
 use super::record_spool::{CancelProbe, RecordSpool, MEMORY_SOURCE_LIMIT};
 use super::snapshot::{compute_source_db_signature, create_history_snapshot_checked};
-use crate::database::models::SyncResult;
-use crate::database::repository::update_source_sync_with_reset;
+use crate::database::models::{SourceReconcileResult, SyncResult};
+use crate::database::repository::{
+    ensure_source_state, get_source_by_id, update_source_reconcile_progress,
+    update_source_state_after_sync, update_source_sync_with_reset,
+};
 use crate::error::{AppError, AppResult};
 
 const OVERLAP_WINDOW_MILLIS: i64 = 48 * 60 * 60 * 1000; // 48 hours
+const FUTURE_TIME_SKEW_LIMIT_MS: i64 = 24 * 60 * 60 * 1000; // isolate timestamps >24h ahead of watermark
 const MTIME_CLOCK_TOLERANCE_MILLIS: i64 = 2_000; // 2 seconds tolerance for filesystem/clock jitter
 
 /// Checks if the history file or its associated WAL/SHM/journal files have been modified since the last sync.
@@ -127,7 +130,7 @@ pub(crate) fn prepare_source_records_checked(
     temp_dir: &Path,
     cancelled: CancelProbe,
 ) -> AppResult<PreparedSourceData> {
-    let sync_watermark_ms = Utc::now().timestamp_millis();
+    let sync_watermark_ms = jiff::Timestamp::now().as_millisecond();
     prepare_with_policy(
         source_id,
         browser,
@@ -162,7 +165,7 @@ pub(crate) fn prepare_source_records_with_cursor(
         prev_signature,
         temp_dir,
         cancelled,
-        Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
     )
 }
 
@@ -213,16 +216,27 @@ fn prepare_with_policy(
         None => false,
     };
 
-    // 3. Determine since_unix_ms with 48h overlap window
+    // 3. Determine since_unix_ms with 48h overlap window and dual-cursor ID threshold.
+    let max_plausible_time = sync_watermark_ms.saturating_add(FUTURE_TIME_SKEW_LIMIT_MS);
+    let safe_last_visit_time = if last_visit_time > max_plausible_time {
+        0
+    } else {
+        last_visit_time
+    };
     let mut recreated = signature_changed;
+    let mut effective_prev_id = if signature_changed {
+        0
+    } else {
+        prev_last_visit_id
+    };
     let mut since_unix_ms = if signature_changed {
         info!(
             "Source #{}: Browser History file signature changed (possible recreation/clear). Switching to safe rescan.",
             source_id
         );
         0
-    } else if last_visit_time > OVERLAP_WINDOW_MILLIS {
-        last_visit_time - OVERLAP_WINDOW_MILLIS
+    } else if safe_last_visit_time > OVERLAP_WINDOW_MILLIS {
+        safe_last_visit_time - OVERLAP_WINDOW_MILLIS
     } else {
         0
     };
@@ -233,7 +247,7 @@ fn prepare_with_policy(
             history_file_path,
             temp_dir,
             since_unix_ms,
-            prev_last_visit_id,
+            effective_prev_id,
             cancelled.clone(),
         )?;
         recreated = recreated || spool.cursor_regressed();
@@ -260,8 +274,8 @@ fn prepare_with_policy(
         .connection_mut()
         .progress_handler(10_000, Some(move || probe()))?;
 
-    // Guard against NTFS tunneling (recreated file keeping old ctime):
-    // if max source visit id regressed below previously committed cursor, force rescan & cursor reset.
+    // Guard against NTFS tunneling (recreated file keeping old ctime) or cleared DB:
+    // if max source visit id regressed below previously committed cursor, force rescan & dual-cursor reset.
     if !recreated && prev_last_visit_id > 0 {
         let max_id_sql = if is_firefox {
             "SELECT COALESCE(MAX(id), 0) FROM moz_historyvisits"
@@ -281,27 +295,34 @@ fn prepare_with_policy(
                 );
                 recreated = true;
                 since_unix_ms = 0;
+                effective_prev_id = 0;
             }
         }
     }
 
     let parsed = if is_firefox {
-        crate::browser::firefox::read_firefox_history_snapshot(
+        crate::browser::firefox::read_firefox_history_snapshot_dual(
             snapshot_guard.connection(),
             since_unix_ms,
+            effective_prev_id,
         )
     } else {
-        read_chromium_history_snapshot(snapshot_guard.connection(), since_unix_ms)
+        read_chromium_history_snapshot_dual(
+            snapshot_guard.connection(),
+            since_unix_ms,
+            effective_prev_id,
+        )
     };
     let records = match parsed {
         Ok(records) => records,
         Err(AppError::MemoryPreparationLimit) => {
             drop(snapshot_guard);
-            let spool = RecordSpool::prepare(
+            let spool = RecordSpool::prepare_dual(
                 history_file_path,
                 temp_dir,
                 is_firefox,
                 since_unix_ms,
+                effective_prev_id,
                 cancelled.clone(),
             )?;
             return Ok(PreparedSourceData {
@@ -362,17 +383,65 @@ pub fn commit_source_records_with_meta(
     trigger_type: &str,
     run_id: Option<i64>,
 ) -> AppResult<SyncResult> {
-    let now = Utc::now().timestamp_millis();
+    commit_source_records_with_guard(
+        archive_conn,
+        source_id,
+        browser,
+        profile,
+        last_visit_time,
+        data,
+        start_time,
+        trigger_type,
+        run_id,
+        |_| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn commit_source_records_with_guard(
+    archive_conn: &mut Connection,
+    source_id: i64,
+    browser: &str,
+    profile: &str,
+    last_visit_time: i64,
+    data: PreparedSourceData,
+    start_time: Instant,
+    trigger_type: &str,
+    run_id: Option<i64>,
+    before_commit: impl FnOnce(&Connection) -> AppResult<()>,
+) -> AppResult<SyncResult> {
+    let now = jiff::Timestamp::now().as_millisecond();
     let mut read_count = 0u32;
 
     let mut inserted_count: u32 = 0;
     let mut duplicate_count: u32 = 0;
-    let failed_count: u32 = 0;
-    let mut max_visit_time = last_visit_time;
+    let mut excluded_count: u32 = 0;
+    let mut failed_count: u32 = 0;
+    let max_plausible_visit_time = data
+        .sync_watermark_ms
+        .saturating_add(FUTURE_TIME_SKEW_LIMIT_MS);
+    let mut max_visit_time = if data.recreated || last_visit_time > max_plausible_visit_time {
+        0
+    } else {
+        last_visit_time
+    };
     let mut max_visit_id: i64 = 0;
+    let mut future_timestamps_isolated: u32 = 0;
 
     {
         let tx = archive_conn.transaction()?;
+        before_commit(&tx)?;
+
+        let state = ensure_source_state(&tx, source_id)?;
+        let current_epoch = if data.recreated {
+            state.epoch.saturating_add(1)
+        } else {
+            state.epoch
+        };
+        let source_uuid = state.source_uuid.clone();
+        let consent_rev = get_source_by_id(&tx, source_id)?
+            .map(|s| s.consent_rev)
+            .unwrap_or(state.consent_rev);
 
         let mut select_url_id_stmt = tx.prepare_cached("SELECT id FROM urls WHERE url = ?1")?;
 
@@ -395,8 +464,36 @@ pub fn commit_source_records_with_meta(
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             "#,
         )?;
+        let mut insert_event_key_stmt = tx.prepare_cached(
+            r#"
+            INSERT OR IGNORE INTO visit_event_keys (
+                source_uuid, epoch, native_id, visit_id,
+                raw_time_precision, raw_timestamp, legacy_event_hash
+            ) VALUES (?1, ?2, ?3, ?4, 'ms', ?5, ?6)
+            "#,
+        )?;
+        let mut find_event_key_visit_stmt = tx.prepare_cached(
+            "SELECT visit_id FROM visit_event_keys WHERE source_uuid = ?1 AND epoch = ?2 AND native_id = ?3",
+        )?;
+        let mut update_duration_stmt = tx.prepare_cached(
+            "UPDATE visits SET visit_duration = ?1 WHERE id = ?2 AND visit_duration < ?1",
+        )?;
         let mut is_excluded_stmt = tx.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM visit_exclusions WHERE event_hash = ?1)",
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM visit_exclusions
+                WHERE event_hash = ?1
+                   OR (source_uuid = ?2 AND native_id = ?3 AND (epoch IS NULL OR epoch = ?4))
+                   OR (source_uuid = ?2 AND normalized_url = ?5 AND visit_time = ?6)
+            )
+            "#,
+        )?;
+        let mut insert_quarantine_stmt = tx.prepare_cached(
+            r#"
+            INSERT OR IGNORE INTO quarantined_events (
+                source_id, source_uuid, epoch, native_id, url, visit_time, reason, detected_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
         )?;
 
         let mut consume = |r: &RawVisitRecord| -> AppResult<()> {
@@ -420,7 +517,11 @@ pub fn commit_source_records_with_meta(
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
                 || trimmed_url.eq_ignore_ascii_case("about:blank")
             {
-                // Clean and ignore invalid / pseudo protocol URLs
+                // Clean and count invalid / pseudo protocol URLs separately from duplicates/exclusions.
+                failed_count += 1;
+                if r.source_visit_id > max_visit_id {
+                    max_visit_id = r.source_visit_id;
+                }
                 return Ok(());
             }
 
@@ -436,8 +537,33 @@ pub fn commit_source_records_with_meta(
             if r.source_visit_id > max_visit_id {
                 max_visit_id = r.source_visit_id;
             }
-            if is_excluded_stmt.query_row(params![&event_hash], |row| row.get::<_, bool>(0))? {
-                duplicate_count += 1;
+            if r.visit_time_unix_ms > max_plausible_visit_time {
+                future_timestamps_isolated += 1;
+                let _ = insert_quarantine_stmt.execute(params![
+                    source_id,
+                    &source_uuid,
+                    current_epoch,
+                    r.source_visit_id,
+                    trimmed_url,
+                    r.visit_time_unix_ms,
+                    "future_timestamp",
+                    now,
+                ]);
+            } else if r.visit_time_unix_ms > max_visit_time {
+                max_visit_time = r.visit_time_unix_ms;
+            }
+            if is_excluded_stmt.query_row(
+                params![
+                    &event_hash,
+                    &source_uuid,
+                    r.source_visit_id,
+                    current_epoch,
+                    &norm.normalized_url,
+                    r.visit_time_unix_ms
+                ],
+                |row| row.get::<_, bool>(0),
+            )? {
+                excluded_count += 1;
                 return Ok(());
             }
             let url_id_res: Result<i64, rusqlite::Error> = (|| {
@@ -464,6 +590,21 @@ pub fn commit_source_records_with_meta(
                 AppError::System("历史 URL 写入失败，已回滚导入，请检查数据库后重试".into())
             })?;
 
+            if let Some(existing_visit_id) = find_event_key_visit_stmt
+                .query_row(
+                    params![&source_uuid, current_epoch, r.source_visit_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                if r.visit_duration > 0 {
+                    let _ =
+                        update_duration_stmt.execute(params![r.visit_duration, existing_visit_id]);
+                }
+                duplicate_count += 1;
+                return Ok(());
+            }
+
             let changed = insert_visit_stmt.execute(params![
                 source_id,
                 url_id,
@@ -476,15 +617,24 @@ pub fn commit_source_records_with_meta(
                 now,
             ])?;
 
-            if r.source_visit_id > max_visit_id {
-                max_visit_id = r.source_visit_id;
-            }
             if changed > 0 {
+                let visit_id = tx.last_insert_rowid();
+                let _ = insert_event_key_stmt.execute(params![
+                    &source_uuid,
+                    current_epoch,
+                    r.source_visit_id,
+                    visit_id,
+                    r.visit_time_unix_ms,
+                    &event_hash
+                ]);
                 inserted_count += 1;
-                if r.visit_time_unix_ms > max_visit_time {
-                    max_visit_time = r.visit_time_unix_ms;
-                }
             } else {
+                if r.visit_duration > 0 {
+                    let _ = tx.execute(
+                        "UPDATE visits SET visit_duration = ?1 WHERE event_hash = ?2 AND visit_duration < ?1",
+                        params![r.visit_duration, &event_hash],
+                    );
+                }
                 duplicate_count += 1;
             }
             Ok(())
@@ -505,7 +655,11 @@ pub fn commit_source_records_with_meta(
         drop(select_url_id_stmt);
         drop(insert_url_stmt);
         drop(insert_visit_stmt);
+        drop(insert_event_key_stmt);
+        drop(find_event_key_visit_stmt);
+        drop(update_duration_stmt);
         drop(is_excluded_stmt);
+        drop(insert_quarantine_stmt);
 
         // Record job in database
         tx.execute(
@@ -519,10 +673,10 @@ pub fn commit_source_records_with_meta(
             params![
                 source_id,
                 now,
-                Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 read_count,
                 inserted_count,
-                duplicate_count,
+                duplicate_count.saturating_add(excluded_count),
                 failed_count,
                 trigger_type,
                 run_id,
@@ -538,12 +692,42 @@ pub fn commit_source_records_with_meta(
             Some(&data.current_signature),
             data.recreated,
         )?;
+        let status_label = if failed_count > 0 || future_timestamps_isolated > 0 {
+            "partial_success"
+        } else {
+            "synced"
+        };
+        update_source_state_after_sync(
+            &tx,
+            source_id,
+            current_epoch,
+            max_visit_id,
+            max_visit_time,
+            data.sync_watermark_ms,
+            data.recreated,
+            status_label,
+            read_count,
+            inserted_count,
+            duplicate_count,
+            excluded_count,
+            failed_count,
+            future_timestamps_isolated,
+            consent_rev,
+        )?;
         if (data.cancelled)() {
             return Err(AppError::VaultLocked(
                 "保险库会话已结束，导入事务已回滚".into(),
             ));
         }
         tx.commit()?;
+    }
+
+    if future_timestamps_isolated > 0 {
+        tracing::warn!(
+            source_id,
+            future_timestamps_isolated,
+            "Isolated abnormal future visit timestamps from source watermark"
+        );
     }
 
     if inserted_count >= 500 {
@@ -553,8 +737,8 @@ pub fn commit_source_records_with_meta(
     let duration_ms = start_time.elapsed().as_millis() as u64;
 
     info!(
-        "Sync completed for source #{}: read={}, inserted={}, duplicate={}, failed={}, took {}ms",
-        source_id, read_count, inserted_count, duplicate_count, failed_count, duration_ms
+        "Sync completed for source #{}: read={}, inserted={}, duplicate={}, excluded={}, failed={}, quarantined={}, took {}ms",
+        source_id, read_count, inserted_count, duplicate_count, excluded_count, failed_count, future_timestamps_isolated, duration_ms
     );
 
     Ok(SyncResult {
@@ -566,8 +750,230 @@ pub fn commit_source_records_with_meta(
         duplicate_count,
         failed_count,
         duration_ms,
+        excluded_count,
+        quarantined_count: future_timestamps_isolated,
         status: crate::database::models::SourceSyncStatus::Success,
         error: None,
+    })
+}
+
+/// Performs one interruptible ID-segment reconciliation step on a browser source (T21),
+/// catching low-ID backfills with preserved older timestamps regardless of the 48h window.
+pub fn reconcile_source_id_segment(
+    archive_conn: &mut Connection,
+    source_id: i64,
+    history_file_path: &Path,
+    temp_dir: &Path,
+    segment_size: i64,
+    cancelled: CancelProbe,
+    before_commit: impl FnOnce(&Connection) -> AppResult<()>,
+) -> AppResult<SourceReconcileResult> {
+    let started = Instant::now();
+    if cancelled() {
+        return Err(AppError::VaultLocked("保险库会话已结束".into()));
+    }
+    let state = ensure_source_state(archive_conn, source_id)?;
+    let step = segment_size.clamp(100, 50_000);
+    let snapshot_guard =
+        create_history_snapshot_checked(history_file_path, temp_dir, cancelled.as_ref())?;
+    let is_firefox = super::snapshot::detect_history_schema_from_conn(snapshot_guard.connection())?;
+    let max_id_sql = if is_firefox {
+        "SELECT COALESCE(MAX(id), 0) FROM moz_historyvisits"
+    } else {
+        "SELECT COALESCE(MAX(id), 0) FROM visits"
+    };
+    let max_source_id: i64 = snapshot_guard
+        .connection()
+        .query_row(max_id_sql, [], |r| r.get(0))?;
+
+    let seg_start = if state.reconcile_cursor_id >= max_source_id {
+        0
+    } else {
+        state.reconcile_cursor_id
+    };
+    let seg_end = seg_start.saturating_add(step).min(max_source_id);
+    let records = if seg_end > seg_start {
+        if is_firefox {
+            crate::browser::firefox::read_firefox_id_segment(
+                snapshot_guard.connection(),
+                seg_start,
+                seg_end,
+            )?
+        } else {
+            super::parser::read_chromium_id_segment(
+                snapshot_guard.connection(),
+                seg_start,
+                seg_end,
+            )?
+        }
+    } else {
+        Vec::new()
+    };
+    drop(snapshot_guard);
+
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut read_count = 0u32;
+    let mut inserted_count = 0u32;
+    let mut duplicate_count = 0u32;
+    let mut excluded_count = 0u32;
+    let mut failed_count = 0u32;
+    let completed_cycle = seg_end >= max_source_id;
+    let next_cursor = if completed_cycle { 0 } else { seg_end };
+
+    {
+        let tx = archive_conn.transaction()?;
+        before_commit(&tx)?;
+        let fresh_state = ensure_source_state(&tx, source_id)?;
+
+        let mut select_url_id_stmt = tx.prepare_cached("SELECT id FROM urls WHERE url = ?1")?;
+        let mut insert_url_stmt = tx.prepare_cached(
+            r#"
+            INSERT INTO urls (url, title, domain, normalized_url)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title
+            WHERE length(excluded.title) > 0 AND COALESCE(urls.title, '') != excluded.title
+            RETURNING id;
+            "#,
+        )?;
+        let mut insert_visit_stmt = tx.prepare_cached(
+            r#"
+            INSERT OR IGNORE INTO visits (
+                source_id, url_id, source_visit_id, visit_time,
+                transition, from_visit, visit_duration, event_hash, imported_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "#,
+        )?;
+        let mut insert_event_key_stmt = tx.prepare_cached(
+            r#"
+            INSERT OR IGNORE INTO visit_event_keys (
+                source_uuid, epoch, native_id, visit_id,
+                raw_time_precision, raw_timestamp, legacy_event_hash
+            ) VALUES (?1, ?2, ?3, ?4, 'ms', ?5, ?6)
+            "#,
+        )?;
+        let mut is_excluded_stmt = tx.prepare_cached(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM visit_exclusions
+                WHERE event_hash = ?1
+                   OR (source_uuid = ?2 AND native_id = ?3 AND (epoch IS NULL OR epoch = ?4))
+                   OR (source_uuid = ?2 AND normalized_url = ?5 AND visit_time = ?6)
+            )
+            "#,
+        )?;
+
+        for r in &records {
+            if cancelled() {
+                return Err(AppError::VaultLocked("保险库会话已结束，对账已中止".into()));
+            }
+            read_count = read_count.saturating_add(1);
+            let trimmed_url = r.url.trim();
+            if trimmed_url.is_empty()
+                || trimmed_url
+                    .as_bytes()
+                    .get(..11)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"javascript:"))
+                || trimmed_url
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+                || trimmed_url.eq_ignore_ascii_case("about:blank")
+            {
+                failed_count += 1;
+                continue;
+            }
+            let norm = normalize_url(trimmed_url);
+            let event_hash = calculate_event_hash(
+                source_id,
+                r.source_visit_id,
+                r.visit_time_unix_ms,
+                &norm.normalized_url,
+            );
+            if is_excluded_stmt.query_row(
+                params![
+                    &event_hash,
+                    &fresh_state.source_uuid,
+                    r.source_visit_id,
+                    fresh_state.epoch,
+                    &norm.normalized_url,
+                    r.visit_time_unix_ms
+                ],
+                |row| row.get::<_, bool>(0),
+            )? {
+                excluded_count += 1;
+                continue;
+            }
+            let url_id = if let Some(id) = insert_url_stmt
+                .query_row(
+                    params![
+                        trimmed_url,
+                        r.title.trim(),
+                        &norm.domain,
+                        &norm.normalized_url
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                id
+            } else {
+                select_url_id_stmt.query_row(params![trimmed_url], |row| row.get::<_, i64>(0))?
+            };
+            let changed = insert_visit_stmt.execute(params![
+                source_id,
+                url_id,
+                r.source_visit_id,
+                r.visit_time_unix_ms,
+                r.transition,
+                r.from_visit,
+                r.visit_duration,
+                &event_hash,
+                now,
+            ])?;
+            if changed > 0 {
+                let visit_id = tx.last_insert_rowid();
+                let _ = insert_event_key_stmt.execute(params![
+                    &fresh_state.source_uuid,
+                    fresh_state.epoch,
+                    r.source_visit_id,
+                    visit_id,
+                    r.visit_time_unix_ms,
+                    &event_hash
+                ]);
+                inserted_count += 1;
+            } else {
+                duplicate_count += 1;
+            }
+        }
+        drop(select_url_id_stmt);
+        drop(insert_url_stmt);
+        drop(insert_visit_stmt);
+        drop(insert_event_key_stmt);
+        drop(is_excluded_stmt);
+
+        update_source_reconcile_progress(
+            &tx,
+            source_id,
+            next_cursor,
+            if completed_cycle { Some(now) } else { None },
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(SourceReconcileResult {
+        source_id,
+        source_uuid: state.source_uuid,
+        segment_start_id: seg_start,
+        segment_end_id: seg_end,
+        max_source_id,
+        completed_cycle,
+        read_count,
+        inserted_count,
+        duplicate_count,
+        excluded_count,
+        failed_count,
+        duration_ms: started.elapsed().as_millis() as u64,
     })
 }
 
@@ -607,23 +1013,24 @@ pub(crate) fn sync_source_history_checked(
         source_id, browser, profile, history_file_path
     );
 
-    let prev_signature: Option<String> = archive_conn
+    let (prev_last_visit_id, prev_signature): (i64, Option<String>) = archive_conn
         .query_row(
-            "SELECT db_fingerprint FROM sources WHERE id = ?1",
+            "SELECT COALESCE(last_visit_id, 0), db_fingerprint FROM sources WHERE id = ?1",
             params![source_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .ok()
-        .flatten();
+        .unwrap_or((0, None));
 
-    let prepared = prepare_source_records_checked(
+    let prepared = prepare_source_records_with_cursor_at(
         source_id,
         browser,
         history_file_path,
+        prev_last_visit_id,
         last_visit_time,
         prev_signature.as_deref(),
         temp_dir,
         cancelled,
+        jiff::Timestamp::now().as_millisecond(),
     )?;
 
     commit_source_records(
@@ -637,26 +1044,26 @@ pub(crate) fn sync_source_history_checked(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn sync_registered_source(
     db: &crate::database::DbState,
     operation: &crate::security::session::VaultOperation,
     source: &crate::database::models::Source,
     path: &Path,
 ) -> AppResult<SyncResult> {
-    sync_registered_source_with_meta(db, operation, source, path, "manual", None)
+    sync_registered_source_checked(db, operation, source, path, |_| Ok(()))
 }
 
-pub(crate) fn sync_registered_source_with_meta(
+pub(crate) fn sync_registered_source_checked(
     db: &crate::database::DbState,
     operation: &crate::security::session::VaultOperation,
     source: &crate::database::models::Source,
     path: &Path,
-    trigger_type: &str,
-    run_id: Option<i64>,
+    before_commit: impl FnOnce(&Connection) -> AppResult<()>,
 ) -> AppResult<SyncResult> {
     operation.check()?;
     let started = Instant::now();
-    let sync_watermark_ms = Utc::now().timestamp_millis();
+    let sync_watermark_ms = jiff::Timestamp::now().as_millisecond();
     let prepared = prepare_source_records_with_cursor_at(
         source.id,
         &source.browser,
@@ -669,7 +1076,7 @@ pub(crate) fn sync_registered_source_with_meta(
         sync_watermark_ms,
     )?;
     operation.with_conn_mut(|conn| {
-        commit_source_records_with_meta(
+        commit_source_records_with_guard(
             conn,
             source.id,
             &source.browser,
@@ -677,8 +1084,9 @@ pub(crate) fn sync_registered_source_with_meta(
             source.last_visit_time,
             prepared,
             started,
-            trigger_type,
-            run_id,
+            "manual",
+            None,
+            before_commit,
         )
     })
 }
@@ -722,7 +1130,7 @@ mod tests {
         let prepare = || PreparedSourceData {
             current_signature: "fixture".into(),
             recreated: false,
-            sync_watermark_ms: Utc::now().timestamp_millis(),
+            sync_watermark_ms: jiff::Timestamp::now().as_millisecond(),
             spool: None,
             cancelled: Arc::new(|| false),
             records: [(1, 1_000_000, "old"), (2, 300_000_000, "new")]
@@ -799,7 +1207,7 @@ mod tests {
             url: "https://deleted.example.test/".into(),
             title: "Deleted visit".into(),
         };
-        let watermark = Utc::now().timestamp_millis() - 60_000;
+        let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
         let prepared = || PreparedSourceData {
             current_signature: "synthetic-signature".into(),
             recreated: false,
@@ -836,7 +1244,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second.inserted_count, 0);
-        assert_eq!(second.duplicate_count, 1);
+        assert_eq!(second.excluded_count, 1);
+        assert_eq!(second.duplicate_count, 0);
         assert_eq!(
             archive
                 .query_row("SELECT count(*) FROM visits", [], |row| row
@@ -1001,12 +1410,12 @@ mod tests {
             archive.create_scalar_function("cancel_stream",0,FunctionFlags::SQLITE_UTF8,move |_|{trigger.store(true,Ordering::Release);Ok(0i64)})?;
             archive.execute_batch("CREATE TRIGGER cancel_import AFTER INSERT ON visits BEGIN SELECT cancel_stream(); END;")?;
             let probe=Arc::new(move ||cancelled.load(Ordering::Acquire));
-            let prepared=prepare_with_policy(row.id,"chrome",&source,0,0,None,&app.join("temp"),(probe,0),Utc::now().timestamp_millis())?;
+            let prepared=prepare_with_policy(row.id,"chrome",&source,0,0,None,&app.join("temp"),(probe,0),jiff::Timestamp::now().as_millisecond())?;
             assert!(commit_source_records(archive,row.id,"chrome","Default",0,prepared,Instant::now()).is_err());
             assert_eq!(archive.query_row("SELECT count(*) FROM visits",[],|r|r.get::<_,i64>(0))?,0);
             assert_eq!(archive.query_row("SELECT count(*) FROM import_jobs",[],|r|r.get::<_,i64>(0))?,0);
             archive.execute_batch("DROP TRIGGER cancel_import; CREATE TRIGGER fail_source_update BEFORE UPDATE ON sources BEGIN SELECT RAISE(ABORT,'synthetic metadata failure'); END;")?;
-            let prepared=prepare_with_policy(row.id,"chrome",&source,0,0,None,&app.join("temp"),(Arc::new(||false),0),Utc::now().timestamp_millis())?;
+            let prepared=prepare_with_policy(row.id,"chrome",&source,0,0,None,&app.join("temp"),(Arc::new(||false),0),jiff::Timestamp::now().as_millisecond())?;
             assert!(commit_source_records(archive,row.id,"chrome","Default",0,prepared,Instant::now()).is_err());
             assert_eq!(archive.query_row("SELECT count(*) FROM visits",[],|r|r.get::<_,i64>(0))?,0);
             assert_eq!(archive.query_row("SELECT count(*) FROM import_jobs",[],|r|r.get::<_,i64>(0))?,0);
@@ -1124,7 +1533,7 @@ mod tests {
             vault.with_conn_mut(|archive| {
                 archive.execute_batch(&format!("CREATE TRIGGER refuse_private_url BEFORE INSERT ON urls BEGIN SELECT RAISE(ABORT, '{marker}'); END;"))?;
                 let row = crate::database::repository::get_or_create_source(archive, "test", "Default", "sqlite", "synthetic")?;
-                let prepared = PreparedSourceData { current_signature: "test".into(), recreated: false, sync_watermark_ms: Utc::now().timestamp_millis(), spool:None,cancelled:std::sync::Arc::new(||false), records: vec![RawVisitRecord {
+                let prepared = PreparedSourceData { current_signature: "test".into(), recreated: false, sync_watermark_ms: jiff::Timestamp::now().as_millisecond(), spool:None,cancelled:std::sync::Arc::new(||false), records: vec![RawVisitRecord {
                     source_visit_id: 2, visit_time_unix_ms: 1700000000001, from_visit: 0, transition: 1, visit_duration: 0,
                     url: format!("https://example.test/{marker}"), title: marker.into(),
                 }] };

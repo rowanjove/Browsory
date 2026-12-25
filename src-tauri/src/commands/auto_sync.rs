@@ -1,4 +1,3 @@
-use chrono::Utc;
 use tauri::State;
 
 use crate::auto_sync::{runner, scheduler, state_file};
@@ -11,13 +10,20 @@ use crate::security::session::VaultOperation;
 
 fn build_auto_sync_status(db: &DbState, operation: &VaultOperation) -> AppResult<AutoSyncStatus> {
     operation.check()?;
-    let (cfg, maybe_instance_id, bound_sources_count, last_run) =
-        operation.with_read_conn(|conn| {
+    let (cfg, maybe_instance_id, bound_sources_count, last_run, cleanup_pending) = operation
+        .with_read_conn(|conn| {
             let cfg = repository::get_auto_sync_config(conn)?;
             let instance_id = repository::get_setting(conn, repository::KEY_AUTO_SYNC_INSTANCE_ID)?;
             let bound_sources_count = repository::count_bound_enabled_sources(conn)?;
             let last_run = repository::list_auto_sync_runs(conn, 1)?.into_iter().next();
-            Ok((cfg, instance_id, bound_sources_count, last_run))
+            let cleanup_pending = repository::auto_sync_cleanup_pending(conn)?;
+            Ok((
+                cfg,
+                instance_id,
+                bound_sources_count,
+                last_run,
+                cleanup_pending,
+            ))
         })?;
     let instance_id = match maybe_instance_id.filter(|v| !v.trim().is_empty()) {
         Some(id) => id,
@@ -32,7 +38,11 @@ fn build_auto_sync_status(db: &DbState, operation: &VaultOperation) -> AppResult
     let task_name = scheduler::task_name(is_portable, &instance_id);
 
     let (scheduler_status, scheduler_error) = if !cfg.enabled {
-        (SchedulerHealthStatus::Disabled, None)
+        if cleanup_pending {
+            (SchedulerHealthStatus::CleanupPending, None)
+        } else {
+            (SchedulerHealthStatus::Disabled, None)
+        }
     } else if let Some(exe) = exe_path.as_deref() {
         scheduler::query_task_health(&task_name, exe, cfg.interval_days)
     } else {
@@ -89,12 +99,39 @@ pub async fn update_auto_sync_config(
         repository::validate_interval_days(interval_days)?;
         let _task_update = scheduler::task_update_guard()?;
 
-        let now_ms = Utc::now().timestamp_millis();
-        let (prev_cfg, instance_id) = operation.with_conn(|conn| {
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let (prev_cfg, instance_id, cleanup_pending) = operation.with_conn(|conn| {
             let prev = repository::get_auto_sync_config(conn)?;
             let id = repository::get_or_create_auto_sync_instance_id(conn)?;
-            Ok((prev, id))
+            let cleanup_pending = repository::auto_sync_cleanup_pending(conn)?;
+            Ok((prev, id, cleanup_pending))
         })?;
+
+        if !enabled {
+            let cleanup_pending = prev_cfg.enabled || cleanup_pending;
+            operation.with_conn_mut(|conn| {
+                let tx = conn.transaction()?;
+                repository::set_auto_sync_config(&tx, false, interval_days, None)?;
+                repository::set_setting(
+                    &tx,
+                    repository::KEY_AUTO_SYNC_CLEANUP_PENDING,
+                    if cleanup_pending { "1" } else { "0" },
+                )?;
+                operation.check()?;
+                tx.commit()?;
+                Ok(())
+            })?;
+            if cleanup_pending {
+                if let Ok(exe) = std::env::current_exe() {
+                    let is_portable = exe.parent().is_some_and(is_portable_install);
+                    let _ = runner::cleanup_disabled_task(
+                        &operation,
+                        &scheduler::task_name(is_portable, &instance_id),
+                    )?;
+                }
+            }
+            return build_auto_sync_status(&db, &operation);
+        }
 
         let exe_path = std::env::current_exe().map_err(|e| {
             crate::error::AppError::System(format!("无法定位主程序可执行文件路径: {e}"))
@@ -102,37 +139,30 @@ pub async fn update_auto_sync_config(
         let is_portable = exe_path.parent().is_some_and(is_portable_install);
         let task_name = scheduler::task_name(is_portable, &instance_id);
 
-        let next_run_at = if enabled {
-            let candidate = prev_cfg
-                .last_success_at
-                .map(|last| runner::compute_next_run_at(last, interval_days))
-                .unwrap_or_else(|| runner::compute_next_run_at(now_ms, interval_days));
-            // Avoid scheduling a past boundary that triggers immediately in a tight loop;
-            // if overdue, schedule 1 minute from now or let user click Sync Now.
-            Some(candidate.max(now_ms + 60_000))
-        } else {
-            None
-        };
-
-        if enabled {
-            scheduler::create_or_update_task(
-                &task_name,
-                &exe_path,
-                &db.temp_dir,
-                interval_days,
-                next_run_at.unwrap_or_else(|| runner::compute_next_run_at(now_ms, interval_days)),
-            )?;
-        } else {
-            scheduler::delete_task(&task_name)?;
-        }
-
-        operation.check()?;
-        operation.with_conn(|conn| {
-            repository::set_auto_sync_config(conn, enabled, interval_days, next_run_at)?;
+        let candidate =
+            runner::compute_next_run_at(prev_cfg.last_success_at.unwrap_or(now_ms), interval_days);
+        // Avoid registering a past boundary and immediately triggering again.
+        let next_run_at = candidate.max(now_ms + 60_000);
+        scheduler::create_or_update_task(
+            &task_name,
+            &exe_path,
+            &db.temp_dir,
+            interval_days,
+            next_run_at,
+        )?;
+        if let Err(err) = operation.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            repository::set_auto_sync_config(&tx, true, interval_days, Some(next_run_at))?;
+            repository::set_setting(&tx, repository::KEY_AUTO_SYNC_CLEANUP_PENDING, "0")?;
             let exe_str = exe_path.to_string_lossy().to_string();
-            repository::update_auto_sync_timestamps(conn, None, None, None, Some(&exe_str))?;
+            repository::update_auto_sync_timestamps(&tx, None, None, None, Some(&exe_str))?;
+            operation.check()?;
+            tx.commit()?;
             Ok(())
-        })?;
+        }) {
+            let _ = scheduler::delete_task(&task_name);
+            return Err(err);
+        }
 
         build_auto_sync_status(&db, &operation)
     })
@@ -164,7 +194,7 @@ pub async fn repair_auto_sync_task(db: State<'_, DbState>) -> AppResult<AutoSync
     let status = super::blocking::run(move || {
         operation.check()?;
         let _task_update = scheduler::task_update_guard()?;
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let (cfg, instance_id) = operation.with_conn(|conn| {
             let cfg = repository::get_auto_sync_config(conn)?;
             let id = repository::get_or_create_auto_sync_instance_id(conn)?;
@@ -190,6 +220,7 @@ pub async fn repair_auto_sync_task(db: State<'_, DbState>) -> AppResult<AutoSync
             )?;
             operation.with_conn(|conn| {
                 let exe_str = exe_path.to_string_lossy().to_string();
+                repository::set_setting(conn, repository::KEY_AUTO_SYNC_CLEANUP_PENDING, "0")?;
                 repository::update_auto_sync_timestamps(
                     conn,
                     None,
@@ -199,7 +230,10 @@ pub async fn repair_auto_sync_task(db: State<'_, DbState>) -> AppResult<AutoSync
                 )
             })?;
         } else {
-            scheduler::delete_task(&task_name)?;
+            operation.with_conn(|conn| {
+                repository::set_setting(conn, repository::KEY_AUTO_SYNC_CLEANUP_PENDING, "1")
+            })?;
+            let _ = runner::cleanup_disabled_task(&operation, &task_name)?;
         }
 
         build_auto_sync_status(&db, &operation)

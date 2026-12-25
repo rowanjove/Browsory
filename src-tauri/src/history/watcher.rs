@@ -65,8 +65,8 @@ impl HistoryWatcher {
             let mut d = self.debouncer.lock().map_err(|e| e.to_string())?;
             d.watcher()
                 .watch(dir, RecursiveMode::NonRecursive)
-                .map_err(|e| format!("Failed to watch directory {:?}: {}", dir, e))?;
-            info!("History Watcher dynamically monitoring: {:?}", dir);
+                .map_err(|e| format!("Failed to watch directory: {:?}", e.kind))?;
+            info!("History Watcher dynamically registered an active source directory");
         }
         Ok(())
     }
@@ -74,7 +74,7 @@ impl HistoryWatcher {
     pub fn unwatch_directory(&self, dir: &Path) -> Result<(), String> {
         let mut d = self.debouncer.lock().map_err(|e| e.to_string())?;
         let _ = d.watcher().unwatch(dir);
-        info!("History Watcher stopped monitoring: {:?}", dir);
+        info!("History Watcher unregistered a source directory");
         Ok(())
     }
 }
@@ -110,22 +110,29 @@ pub fn start_history_watcher(db_state: DbState) -> Result<Arc<HistoryWatcher>, S
                     }
                 }
                 Err(e) => {
-                    warn!("History watcher debounce event error: {:?}", e);
+                    warn!(error_kind = ?e.kind, "History watcher debounce event error");
                 }
             },
         )
-        .map_err(|e| format!("Failed to create notify debouncer: {}", e))?;
+        .map_err(|e| format!("Failed to create notify debouncer: {:?}", e.kind))?;
 
     // 2. Register all active sources' directories
     let watched_dirs = get_active_history_directories(&db_state);
+    let mut registered_dirs = 0usize;
     for dir in &watched_dirs {
         if dir.exists() {
             if let Err(e) = debouncer.watcher().watch(dir, RecursiveMode::NonRecursive) {
-                warn!("Failed to watch browser history directory {:?}: {}", dir, e);
+                warn!(error_kind = ?e.kind, "Failed to watch browser history directory");
             } else {
-                info!("History Watcher actively monitoring: {:?}", dir);
+                registered_dirs += 1;
             }
         }
+    }
+    if registered_dirs > 0 {
+        info!(
+            registered_dirs,
+            "History Watcher actively monitoring authorized source directories"
+        );
     }
 
     // 3. Fallback periodic sweep (every 30 minutes)
@@ -171,6 +178,7 @@ fn trigger_silent_sync(db_state: &DbState) {
     }
 
     if crate::history::coordinator::global_sync_coordinator().is_running() {
+        crate::history::coordinator::global_sync_coordinator().mark_pending_recheck();
         return;
     }
 
@@ -185,31 +193,43 @@ fn trigger_silent_sync(db_state: &DbState) {
         let Some(_lease) = crate::history::coordinator::global_sync_coordinator()
             .try_acquire(crate::database::models::SyncTriggerType::Watcher)
         else {
+            crate::history::coordinator::global_sync_coordinator().mark_pending_recheck();
             return;
         };
-        let results = match crate::history::batch_sync::sync_all_registered_with_options(
-            &state, &operation, "watcher", None, 1,
-        ) {
-            Ok(results) => results,
-            Err(error) => {
-                if operation.check().is_ok() {
-                    tracing::warn!("Background sync did not complete: {}", error);
+        let mut total_inserted: u32 = 0;
+        let mut failed_total: usize = 0;
+        // Run current sweep plus at most one coalesced follow-up recheck if writes arrived mid-sync.
+        for pass in 0..2 {
+            let results = match crate::history::batch_sync::sync_all_registered_with_options(
+                &state, &operation, "watcher", None, 1,
+            ) {
+                Ok(results) => results,
+                Err(error) => {
+                    if operation.check().is_ok() {
+                        tracing::warn!("Background sync did not complete: {}", error);
+                    }
+                    return;
                 }
-                return;
+            };
+            total_inserted = total_inserted
+                .saturating_add(results.iter().map(|r| r.inserted_count).sum::<u32>());
+            failed_total += results
+                .iter()
+                .filter(|r| r.status == crate::database::models::SourceSyncStatus::Failed)
+                .count();
+            if pass == 0
+                && !crate::history::coordinator::global_sync_coordinator().take_pending_recheck()
+            {
+                break;
             }
-        };
-        let total_inserted: u32 = results.iter().map(|r| r.inserted_count).sum();
+        }
         if let Some(app) = APP_EVENTS.get() {
             // Only notify; the frontend re-queries through its current protected IPC session.
             let _ = app.emit("browsory://sync-status", ());
         }
-        let failed = results
-            .iter()
-            .filter(|r| r.status == crate::database::models::SourceSyncStatus::Failed)
-            .count();
-        if failed > 0 {
+        if failed_total > 0 {
             tracing::warn!(
-                failed_sources = failed,
+                failed_sources = failed_total,
                 "Background sync has source failures; see Sync Center"
             );
         }
@@ -225,12 +245,10 @@ fn trigger_silent_sync(db_state: &DbState) {
 
 fn get_active_history_directories(db_state: &DbState) -> HashSet<PathBuf> {
     let mut dirs = HashSet::new();
-    let sources = db_state
-        .with_conn(|conn| Ok(list_sources(conn).unwrap_or_default()))
-        .unwrap_or_default();
+    let sources = db_state.with_read_conn(list_sources).unwrap_or_default();
 
     for s in sources {
-        if s.enabled {
+        if s.allows(crate::database::models::CollectionPurpose::InAppAuto) {
             let p = Path::new(&s.history_path);
             if let Some(parent) = p.parent() {
                 dirs.insert(parent.to_path_buf());
@@ -238,4 +256,92 @@ fn get_active_history_directories(db_state: &DbState) -> HashSet<PathBuf> {
         }
     }
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::models::SourceCollectionMode;
+    use crate::database::repository::{get_or_create_source, set_source_consent};
+
+    #[test]
+    fn directory_refresh_excludes_one_time_and_disabled_sources() {
+        let root =
+            std::env::temp_dir().join(format!("browsory_watch_sources_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let db = DbState {
+            _directory_lock: None,
+            vault: Arc::new(crate::security::vault::VaultManager::unlocked_fixture(
+                root.clone(),
+            )),
+            app_dir: root.clone(),
+            temp_dir: root.join("temp"),
+            logs_dir: root.join("logs"),
+        };
+        db.with_conn(|conn| {
+            let in_app_path = root.join("browser_in_app").join("History");
+            let in_app = get_or_create_source(
+                conn,
+                "chrome",
+                "in_app",
+                "auto",
+                &in_app_path.to_string_lossy(),
+            )?;
+            set_source_consent(conn, in_app.id, SourceCollectionMode::InApp, false)?;
+
+            let headless_path = root.join("browser_headless").join("History");
+            let headless = get_or_create_source(
+                conn,
+                "firefox",
+                "headless",
+                "auto",
+                &headless_path.to_string_lossy(),
+            )?;
+            set_source_consent(conn, headless.id, SourceCollectionMode::Headless, false)?;
+
+            // Legacy/unconsented, one-time, takeout, and paused sources must never be watched.
+            let legacy_path = root.join("legacy_unconsented").join("History");
+            get_or_create_source(
+                conn,
+                "chrome",
+                "legacy",
+                "auto",
+                &legacy_path.to_string_lossy(),
+            )?;
+            let snapshot_path = root.join("snapshot").join("History");
+            get_or_create_source(
+                conn,
+                "chrome",
+                "snapshot",
+                "manual",
+                &snapshot_path.to_string_lossy(),
+            )?;
+            let takeout_path = root.join("takeout").join("History");
+            get_or_create_source(
+                conn,
+                "chrome",
+                "takeout",
+                "takeout",
+                &takeout_path.to_string_lossy(),
+            )?;
+            let paused_path = root.join("paused").join("History");
+            let paused = get_or_create_source(
+                conn,
+                "chrome",
+                "paused",
+                "auto",
+                &paused_path.to_string_lossy(),
+            )?;
+            set_source_consent(conn, paused.id, SourceCollectionMode::Paused, false)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            get_active_history_directories(&db),
+            HashSet::from([root.join("browser_in_app"), root.join("browser_headless")])
+        );
+        db.vault.lock().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

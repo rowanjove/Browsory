@@ -1,4 +1,3 @@
-use chrono::Utc;
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -11,7 +10,9 @@ use crate::error::{AppError, AppResult};
 
 pub mod attachments;
 mod legacy;
+pub mod native_receiver;
 pub mod retirement;
+pub mod versions;
 pub use legacy::{migrate_legacy_disk_archives, migrate_legacy_disk_archives_checked};
 
 pub const MAX_MARKDOWN_BYTES: u64 = 8 * 1024 * 1024;
@@ -153,6 +154,11 @@ pub fn save_offline_archive(
         params![payload.url_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    if crate::database::repository::is_url_hidden(conn, &db_domain, &db_url)? {
+        return Err(AppError::Security(
+            "该网址命中隐藏隐私规则，拒绝保存离线归档".into(),
+        ));
+    }
 
     let title = payload
         .title
@@ -185,7 +191,7 @@ pub fn save_offline_archive(
         size_bytes += md.len() as u64;
 
         // Upsert into page_contents table for FTS5 full-text indexing
-        let now = Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let word_count = md.split_whitespace().count() as i64;
         let author = payload.author.clone().unwrap_or_default();
         conn.execute(
@@ -215,7 +221,7 @@ pub fn save_offline_archive(
         size_bytes += comp.len() as u64;
     }
 
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
 
     // Upsert into offline_archives table directly storing encrypted content in SQLCipher
     let record_id: i64 = conn.query_row(
@@ -307,6 +313,10 @@ pub fn get_offline_archive(
     let Some((summary, db_markdown, db_html)) = result else {
         return Ok(None);
     };
+    // Hidden privacy rules are a strict direct-access boundary.
+    if crate::database::repository::is_url_hidden(conn, &summary.domain, &summary.url)? {
+        return Ok(None);
+    }
     validate_uuid(&summary.page_uuid)?;
     let markdown_content = match db_markdown {
         Some(text) => Some(text),
@@ -337,19 +347,39 @@ pub fn list_offline_archives(
     limit: u32,
     offset: u32,
 ) -> AppResult<Vec<PageArchiveSummary>> {
-    let mut stmt = conn.prepare(
+    let active_rules = crate::database::repository::get_active_privacy_rules(conn)?;
+    let mut hidden_conditions = Vec::new();
+    let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    crate::database::repository::build_hidden_rule_conditions(
+        &active_rules,
+        "u.domain",
+        "u.url",
+        &mut hidden_conditions,
+        &mut param_values,
+    );
+    let where_clause = if hidden_conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", hidden_conditions.join(" AND "))
+    };
+    let sql = format!(
         r#"
         SELECT oa.id, oa.url_id, oa.page_uuid, u.url, oa.title, oa.domain,
                oa.archive_level, oa.relative_path, oa.has_markdown,
                oa.has_snapshot_html, oa.has_screenshot, oa.size_bytes, oa.archived_at
         FROM offline_archives oa
         JOIN urls u ON oa.url_id = u.id
+        {where_clause}
         ORDER BY oa.archived_at DESC
-        LIMIT ?1 OFFSET ?2
-        "#,
-    )?;
+        LIMIT ? OFFSET ?
+        "#
+    );
+    param_values.push(Box::new(limit));
+    param_values.push(Box::new(offset));
+    let mut stmt = conn.prepare(&sql)?;
+    let params_ref: Vec<&dyn rusqlite::ToSql> = param_values.iter().map(|b| b.as_ref()).collect();
 
-    let rows = stmt.query_map(params![limit, offset], |r| {
+    let rows = stmt.query_map(params_ref.as_slice(), |r| {
         Ok(PageArchiveSummary {
             id: r.get(0)?,
             url_id: r.get(1)?,
@@ -377,12 +407,34 @@ pub fn delete_offline_archive(
     page_uuid: &str,
 ) -> AppResult<()> {
     validate_uuid(page_uuid)?;
-    // Remove the reading entry only. Verified legacy recovery copies and their
-    // source directories need a separate explicit retirement workflow.
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let target: Option<(i64, String, String)> = tx
+        .query_row(
+            "SELECT oa.url_id, COALESCE(u.url, ''), COALESCE(u.domain, oa.domain, '')
+             FROM offline_archives oa
+             LEFT JOIN urls u ON u.id = oa.url_id
+             WHERE oa.page_uuid = ?1",
+            [page_uuid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((uid, url, domain)) = target else {
+        tx.commit()?;
+        return Ok(());
+    };
+    if crate::database::repository::is_url_hidden(&tx, &domain, &url)? {
+        return Err(AppError::Security(
+            "该离线归档命中隐藏隐私规则，拒绝删除".into(),
+        ));
+    }
+    // Remove the reading entry and extracted full-text atomically. Visits, favorites,
+    // and verified legacy recovery copies on disk remain intact.
+    tx.execute(
         "DELETE FROM offline_archives WHERE page_uuid=?1",
         [page_uuid],
     )?;
+    tx.execute("DELETE FROM page_contents WHERE url_id=?1", [uid])?;
+    tx.commit()?;
     Ok(())
 }
 

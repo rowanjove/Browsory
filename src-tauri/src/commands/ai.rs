@@ -35,11 +35,6 @@ mod acceptance_tests {
 
     #[test]
     fn ai_commands_exclude_private_history_in_real_loopback_requests() {
-        let embedding =
-            FixtureServer::json(serde_json::json!({"data":[{"index":0,"embedding":[1.0,0.0]}]}));
-        let chat = FixtureServer::json(
-            serde_json::json!({"choices":[{"message":{"content":"Synthetic report"}}]}),
-        );
         let root =
             std::env::temp_dir().join(format!("browsory_ai_policy_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -54,13 +49,13 @@ mod acceptance_tests {
                 (5,'https://public.example/ÄRZTE','UNICODE_PRIVATE_PAGE','public.example');
                 INSERT INTO topics(id,name,category,created_at) VALUES(1001,'PUBLIC_TOPIC','fixture',0),(1002,'PRIVATE_TOPIC','fixture',0),(1003,'INTERNAL_TOPIC','fixture',0),(1004,'FILE_TOPIC','fixture',0);
                 INSERT INTO url_topics(url_id,topic_id) VALUES(1,1001),(2,1001),(2,1002),(3,1003),(4,1004);")?;
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             for id in 1..=5 {
                 conn.execute("INSERT INTO visits(source_id,url_id,source_visit_id,visit_time,event_hash,imported_at) VALUES(1,?1,?1,?2,?3,0)",rusqlite::params![id,now,format!("ai-http-fixture-{id}")])?;
             }
             crate::database::repository::add_privacy_rule(conn,"private.example","private")?;
             crate::database::repository::add_privacy_rule(conn,"ärzte","private")?;
-            for (key, value) in [("ai_embedding_base_url",embedding.base_url.as_str()),("ai_base_url",chat.base_url.as_str()),("ai_embedding_model","fixture-embedding"),("ai_model","fixture-chat")] {
+            for (key, value) in [("ai_embedding_model","fixture-embedding"),("ai_model","fixture-chat")] {
                 crate::database::repository::set_setting(conn,key,value)?;
             }
             Ok(())
@@ -83,16 +78,33 @@ mod acceptance_tests {
         let webview = tauri::WebviewWindowBuilder::new(&app, "ai-policy-test", Default::default())
             .build()
             .unwrap();
-        for (command, body) in [
+        let mut requests = Vec::new();
+        for (command, body, endpoint_setting, response_body) in [
             (
                 "generate_embeddings_batch",
                 serde_json::json!({"model":null,"batchSize":30}),
+                "ai_embedding_base_url",
+                serde_json::json!({"data":[{"index":0,"embedding":[1.0,0.0]}]}),
             ),
             (
                 "generate_ai_period_comparison",
                 serde_json::json!({"days":30}),
+                "ai_base_url",
+                serde_json::json!({"choices":[{"message":{"content":"Synthetic report"}}]}),
             ),
         ] {
+            // Start each listener only when its IPC is ready. The accept
+            // deadline should measure this request, independent of vault setup.
+            let server = FixtureServer::json(response_body);
+            vault
+                .with_conn(|conn| {
+                    crate::database::repository::set_setting(
+                        conn,
+                        endpoint_setting,
+                        &server.base_url,
+                    )
+                })
+                .unwrap();
             let response = get_ipc_response(
                 &webview,
                 tauri::webview::InvokeRequest {
@@ -106,16 +118,13 @@ mod acceptance_tests {
                 },
             );
             assert!(response.is_ok(), "{command}: {response:?}");
+            let captured = server.body.recv_timeout(Duration::from_secs(2)).unwrap();
+            requests.push(serde_json::from_slice::<serde_json::Value>(&captured).unwrap());
         }
-        let embedding_request: serde_json::Value =
-            serde_json::from_slice(&embedding.body.recv_timeout(Duration::from_secs(2)).unwrap())
-                .unwrap();
+        let [embedding_request, chat_request] = requests.try_into().unwrap();
         let inputs = embedding_request["input"].as_array().unwrap();
         assert_eq!(inputs.len(), 1);
         assert!(inputs[0].as_str().unwrap().contains("PUBLIC_PAGE"));
-        let chat_request: serde_json::Value =
-            serde_json::from_slice(&chat.body.recv_timeout(Duration::from_secs(2)).unwrap())
-                .unwrap();
         let prompt = chat_request["messages"].to_string();
         assert!(prompt.contains("PUBLIC_TOPIC"));
         assert!(prompt.contains("本期首次访问 1 次"));
@@ -255,14 +264,29 @@ pub async fn generate_embeddings_batch(
             let emb_model = model.unwrap_or(configured_model);
 
             let candidate_model = emb_model.clone();
-            let unindexed = super::blocking::with_operation(&operation, move |operation| {
-                operation.with_conn(|conn| repo_get_unindexed_urls(conn, &candidate_model, limit))
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            let (policy_rev, unindexed) =
+                super::blocking::with_operation(&operation, move |operation| {
+                    operation.with_read_conn(|conn| {
+                        let rev = crate::database::repository::get_privacy_policy_revision(conn)?;
+                        let items = repo_get_unindexed_urls(conn, &candidate_model, limit)?;
+                        Ok((rev, items))
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())?;
 
             if unindexed.is_empty() {
                 return Ok(0);
+            }
+
+            // Re-verify policy revision immediately before outbound network transmission.
+            let pre_send_rev = super::blocking::with_operation(&operation, move |operation| {
+                operation.with_read_conn(crate::database::repository::get_privacy_policy_revision)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if pre_send_rev != policy_rev {
+                return Err("隐私规则或删除记录在发送索引前变更，已取消本次向量请求".to_string());
             }
 
             let texts: Vec<String> = unindexed
@@ -296,7 +320,36 @@ pub async fn generate_embeddings_batch(
                         (url_id, sample, emb, emb_model.as_str())
                     })
                     .collect();
-                operation.with_conn(|conn| repo_save_page_embeddings(conn, &records))
+                operation.with_conn(|conn| {
+                    let current_rev =
+                        crate::database::repository::get_privacy_policy_revision(conn)?;
+                    if current_rev != policy_rev {
+                        return Err(AppError::Security(
+                            "隐私规则或删除记录在索引期间变更，已作废在途向量落库".into(),
+                        ));
+                    }
+                    // Final per-URL check under archive writer lock before saving embeddings.
+                    let mut authorized = Vec::with_capacity(records.len());
+                    for rec in records {
+                        let meta: Option<(String, String, bool)> = rusqlite::OptionalExtension::optional(
+                            conn.query_row(
+                                "SELECT url, COALESCE(domain, ''), EXISTS(SELECT 1 FROM visits WHERE url_id = urls.id) FROM urls WHERE id = ?1",
+                                rusqlite::params![rec.0],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            ),
+                        )?;
+                        if let Some((url, domain, has_visits)) = meta {
+                            if has_visits
+                                && !crate::database::repository::is_url_excluded_for_ai(
+                                    conn, &domain, &url,
+                                )?
+                            {
+                                authorized.push(rec);
+                            }
+                        }
+                    }
+                    repo_save_page_embeddings(conn, &authorized)
+                })
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -323,9 +376,13 @@ pub async fn hybrid_search(
             }
 
             let app_dir = db.app_dir.clone();
-            let (base_url, emb_model, api_key) =
+            let (base_url, emb_model, api_key, policy_rev) =
                 super::blocking::with_operation(&operation, move |operation| {
-                    operation.with_read_conn(|conn| get_embedding_credentials(conn, &app_dir))
+                    operation.with_read_conn(|conn| {
+                        let creds = get_embedding_credentials(conn, &app_dir)?;
+                        let rev = crate::database::repository::get_privacy_policy_revision(conn)?;
+                        Ok((creds.0, creds.1, creds.2, rev))
+                    })
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -346,6 +403,13 @@ pub async fn hybrid_search(
             let query_text = trimmed.to_string();
             super::blocking::with_operation(&operation, move |operation| {
                 operation.with_read_conn(|conn| {
+                    let current_rev =
+                        crate::database::repository::get_privacy_policy_revision(conn)?;
+                    if current_rev != policy_rev {
+                        return Err(AppError::Security(
+                            "隐私规则或删除记录在搜索期间发生变更，已作废在途搜索结果".into(),
+                        ));
+                    }
                     repo_hybrid_search_history(
                         conn,
                         &query_text,
@@ -454,11 +518,17 @@ pub async fn generate_ai_period_comparison(
     operation
         .run(async {
             let selected_days = days.unwrap_or(30);
-            let evolution = super::blocking::with_operation(&operation, move |operation| {
-                operation.with_conn(|conn| repo_get_interest_evolution_for_ai(conn, selected_days))
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            let db_state = db.inner().clone();
+            let (policy_rev, evolution) =
+                super::blocking::with_operation(&operation, move |operation| {
+                    operation.with_conn(|conn| {
+                        let rev = crate::database::repository::get_privacy_policy_revision(conn)?;
+                        let evo = repo_get_interest_evolution_for_ai(conn, selected_days)?;
+                        Ok((rev, evo))
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())?;
 
             let mut context = format!(
                 "【统计区间】：最近 {} 天 vs 上一周期 {} 天\n\n",
@@ -514,12 +584,12 @@ pub async fn generate_ai_period_comparison(
                 context
             );
 
-            crate::commands::settings::call_ai_completion(
-                crate::commands::settings::AiRequestPayload {
-                    prompt,
-                    system_prompt: Some(system_prompt.to_string()),
-                },
-                db,
+            crate::commands::settings::execute_ai_completion_checked(
+                prompt,
+                Some(system_prompt.to_string()),
+                policy_rev,
+                &db_state,
+                &operation,
             )
             .await
         })

@@ -195,6 +195,12 @@ fn main() -> Result<()> {
         let pair = VaultManager::new(pairs[0].path());
         assert_eq!(pair.status(), VaultStatus::Locked);
         pair.unlock_with_password(PASSWORD)?;
+        if pair
+            .envelope()
+            .is_some_and(|env| !env.recovery_key_confirmed)
+        {
+            pair.confirm_recovery_key(&recovery)?;
+        }
         let recovered = pair.with_conn(|c| Ok(fingerprint(c).expect("recovery fingerprint")))?;
         assert_eq!(recovered, before);
         pair.lock()?;

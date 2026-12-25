@@ -1,4 +1,3 @@
-use chrono::{Local, TimeZone};
 use rusqlite::Connection;
 use rust_xlsxwriter::{Format, Workbook, Worksheet};
 use serde::Deserialize;
@@ -129,11 +128,12 @@ fn visit_records(
     check: &impl Fn() -> AppResult<()>,
     mut visit: impl FnMut(ExportRecord) -> AppResult<()>,
 ) -> AppResult<usize> {
-    let empty = HistoryFilter::default();
+    let mut selected_only_filter = HistoryFilter::default();
     let filter = if options.visit_ids.is_some() {
-        &empty
+        selected_only_filter.ai_scope = options.filter.as_ref().is_some_and(|f| f.ai_scope);
+        &selected_only_filter
     } else {
-        options.filter.as_ref().unwrap_or(&empty)
+        options.filter.as_ref().unwrap_or(&selected_only_filter)
     };
     let (mut conditions, mut values) = history_conditions(conn, filter)?;
     if let Some(ids) = &options.visit_ids {
@@ -157,16 +157,19 @@ fn visit_records(
     let mut statement = conn.prepare(&sql)?;
     let mut rows = statement.query(args.as_slice())?;
     let mut count = 0;
+    let zone = jiff::tz::TimeZone::system();
     while let Some(row) = rows.next()? {
         if count % 128 == 0 {
             check()?;
         }
         let time_ms: i64 = row.get(1)?;
-        let time = Local
-            .timestamp_millis_opt(time_ms)
-            .single()
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_else(|| time_ms.to_string());
+        let time = jiff::Timestamp::from_millisecond(time_ms)
+            .map(|ts| {
+                zone.to_datetime(ts)
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| time_ms.to_string());
         visit(ExportRecord {
             id: row.get(0)?,
             time,

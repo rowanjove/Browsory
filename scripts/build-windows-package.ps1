@@ -10,7 +10,8 @@ if ($version -ne $packageConfig.version -or -not $cargoVersionMatch.Success -or 
     throw 'package.json, Cargo.toml and tauri.conf.json versions must match'
 }
 
-$oldStaticRuntime = $env:STATIC_VCRUNTIME
+$opensslInputs = & (Join-Path $PSScriptRoot 'windows-openssl-build-inputs.ps1')
+$oldOpenSslInputs = @{}
 $oldEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $oldRustFlags = $env:RUSTFLAGS
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
@@ -27,9 +28,12 @@ if ($oldEncodedRustFlags) {
     $rustFlags = $pathRemapFlags
 }
 $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join $flagSeparator
-$env:STATIC_VCRUNTIME = 'true'
 Push-Location $workspace
 try {
+    foreach ($entry in $opensslInputs.GetEnumerator()) {
+        $oldOpenSslInputs[$entry.Key] = [Environment]::GetEnvironmentVariable($entry.Key)
+        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value)
+    }
     & pnpm tauri build --bundles nsis
     if ($LASTEXITCODE -ne 0) { throw "Tauri packaging failed with exit code $LASTEXITCODE" }
 
@@ -52,6 +56,7 @@ try {
         @{ Source = (Join-Path $workspace 'NOTICE'); Destination = 'NOTICE' },
         @{ Source = (Join-Path $workspace 'docs/THIRD_PARTY_NOTICES.md'); Destination = 'THIRD_PARTY_NOTICES.md' },
         @{ Source = (Join-Path $workspace 'src-tauri/openssl/LICENSE.txt'); Destination = 'OpenSSL-LICENSE.txt' },
+        @{ Source = (Join-Path $workspace 'src-tauri/openssl/provenance.json'); Destination = 'OpenSSL-PROVENANCE.json' },
         @{ Source = (Join-Path $workspace 'docs/licenses/sqlcipher-src/LICENSE'); Destination = 'SQLCipher-LICENSE' },
         @{ Source = (Join-Path $workspace 'docs/licenses/sqlcipher-src/LICENSE-sqlcipher'); Destination = 'LICENSE-sqlcipher' },
         @{ Source = (Join-Path $workspace 'docs/licenses/sqlcipher-src/LICENSE-libtomcrypt'); Destination = 'LICENSE-libtomcrypt' },
@@ -103,7 +108,9 @@ try {
 }
 finally {
     Pop-Location
-    $env:STATIC_VCRUNTIME = $oldStaticRuntime
+    foreach ($entry in $oldOpenSslInputs.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value)
+    }
     $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedRustFlags
     $env:RUSTFLAGS = $oldRustFlags
 }

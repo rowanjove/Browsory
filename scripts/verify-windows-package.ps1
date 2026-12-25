@@ -6,6 +6,8 @@ foreach($module in @('Microsoft.PowerShell.Utility','Microsoft.PowerShell.Manage
 $file = Get-Item -LiteralPath $Executable
 if ($file.Length -lt 256 -or $file.Length -gt 512MB) { throw 'Unexpected executable size' }
 $workspace = Split-Path -Parent $PSScriptRoot
+$provenanceEntry = 'licenses/OpenSSL-PROVENANCE.json'
+$provenanceHash = (Get-FileHash -LiteralPath (Join-Path $workspace 'src-tauri/openssl/provenance.json')).Hash
 $tauriConfig = Get-Content -LiteralPath (Join-Path $workspace 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json
 if ($tauriConfig.bundle.license -ne 'Apache-2.0' -or $tauriConfig.bundle.licenseFile -ne '../LICENSE') {
     throw 'Installer must declare the Apache-2.0 license and bundle LICENSE'
@@ -14,6 +16,7 @@ $licenseDestinations = @(
     'licenses/NOTICE',
     'licenses/THIRD_PARTY_NOTICES.md',
     'licenses/OpenSSL-LICENSE.txt',
+    $provenanceEntry,
     'licenses/SQLCipher-LICENSE',
     'licenses/LICENSE-sqlcipher',
     'licenses/LICENSE-libtomcrypt',
@@ -28,6 +31,7 @@ $licenseSources = @(
     '../NOTICE',
     '../docs/THIRD_PARTY_NOTICES.md',
     'openssl/LICENSE.txt',
+    'openssl/provenance.json',
     '../docs/licenses/sqlcipher-src/LICENSE',
     '../docs/licenses/sqlcipher-src/LICENSE-sqlcipher',
     '../docs/licenses/sqlcipher-src/LICENSE-libtomcrypt',
@@ -60,6 +64,26 @@ if ($Installer) {
             throw "NSIS installer script does not include $destination"
         }
     }
+    $sevenZip = Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    if (-not $sevenZip) { $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe' }
+    if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
+        throw '7-Zip is required to read the built NSIS archive without running it'
+    }
+    $extracted = Join-Path ([IO.Path]::GetTempPath()) ('browsory-nsis-input-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $extracted | Out-Null
+    $provenance = Join-Path $extracted 'OpenSSL-PROVENANCE.json'
+    try {
+        & $sevenZip e -y "-o$extracted" $Installer $provenanceEntry | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $provenance -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $provenance).Hash -ne $provenanceHash) {
+            throw 'NSIS installer OpenSSL provenance does not match the verified build input'
+        }
+    } finally {
+        if (Test-Path -LiteralPath $provenance -PathType Leaf) {
+            Remove-Item -LiteralPath $provenance -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $extracted -ErrorAction SilentlyContinue
+    }
 }
 if ($PortableZip) {
     if (-not (Test-Path -LiteralPath $PortableZip -PathType Leaf)) { throw 'Portable ZIP is missing' }
@@ -70,6 +94,14 @@ if ($PortableZip) {
         foreach ($destination in @('licenses/LICENSE') + $licenseDestinations) {
             if ($destination -notin $entryNames) { throw "Portable ZIP is missing $destination" }
         }
+        $provenance = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -ceq $provenanceEntry })
+        if ($provenance.Count -ne 1) { throw 'Portable ZIP must include exactly one OpenSSL provenance entry' }
+        $stream = $provenance[0].Open()
+        try {
+            if ((Get-FileHash -InputStream $stream).Hash -ne $provenanceHash) {
+                throw 'Portable ZIP OpenSSL provenance does not match the verified build input'
+            }
+        } finally { $stream.Dispose() }
     }
     finally { $archive.Dispose() }
 }

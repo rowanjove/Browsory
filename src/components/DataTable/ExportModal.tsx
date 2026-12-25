@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { X, Download, FileSpreadsheet, FileText, Code2, Loader2, AlertTriangle } from 'lucide-react';
 import { save } from '@tauri-apps/plugin-dialog';
-import { useHistoryStore, calculateTimeRange } from '../../stores/useHistoryStore';
+import { useHistoryStore } from '../../stores/useHistoryStore';
 import { useAppStore } from '../../stores/useAppStore';
 import { tauriApi } from '../../services/tauri';
-import { ExportOptions, HistoryFilter } from '../../types';
+import { ExportOptions } from '../../types';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { useSensitiveAction } from '../../hooks/useSensitiveAction';
 
@@ -14,19 +14,7 @@ interface ExportModalProps {
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose }) => {
-  const {
-    search,
-    selectedBrowsers,
-    selectedProfiles,
-    selectedIds,
-    timeRange,
-    customStartTime,
-    customEndTime,
-    selectedDate,
-    onlyFavorites,
-    selectedTag,
-    sortBy,
-  } = useHistoryStore();
+  const selectedIds = useHistoryStore(state => state.selectedIds);
   const { showToast, t } = useAppStore();
   const captureAction = useSensitiveAction(isOpen);
 
@@ -61,6 +49,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose }) => 
     setIsExporting(true);
     try {
       const assertActionCurrent = captureAction();
+      const visitIds = scope === 'selected' ? Array.from(selectedIds) : undefined;
+      if (visitIds?.length === 0) return;
+      const filter = scope === 'filtered' ? useHistoryStore.getState().getCurrentFilter() : undefined;
       // 1. Choose default file name
       const nowStr = new Date().toISOString().slice(0, 10);
       const defaultPath = `browser-history-${nowStr}.${format}`;
@@ -86,40 +77,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose }) => 
       // 2. Prepare filter and options
       const activeColumns = Object.keys(columns).filter((k) => columns[k]);
 
-      let visitIds: number[] | undefined;
-      let filter: HistoryFilter | undefined;
-
-      if (scope === 'selected') {
-        visitIds = Array.from(selectedIds);
-      } else if (scope === 'filtered') {
-        let startTime: number | undefined;
-        let endTime: number | undefined;
-
-        if (selectedDate) {
-          const [y, m, d] = selectedDate.split('-').map(Number);
-          const dayStart = new Date(y, m - 1, d, 0, 0, 0, 0);
-          const dayEnd = new Date(y, m - 1, d, 23, 59, 59, 999);
-          startTime = dayStart.getTime();
-          endTime = dayEnd.getTime();
-        } else if (timeRange === 'custom') {
-          startTime = customStartTime || undefined;
-          endTime = customEndTime || undefined;
-        } else {
-          [startTime, endTime] = calculateTimeRange(timeRange);
-        }
-
-        filter = {
-          search: search.trim() || undefined,
-          browsers: selectedBrowsers.length > 0 ? selectedBrowsers : undefined,
-          profiles: selectedProfiles.length > 0 ? selectedProfiles : undefined,
-          start_time: startTime,
-          end_time: endTime,
-          only_favorites: onlyFavorites ? true : undefined,
-          tag: selectedTag || undefined,
-          sort_by: sortBy,
-        };
-      }
-
       const options: ExportOptions = {
         format,
         file_path: selectedPath,
@@ -140,7 +97,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose }) => 
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[1px] animate-in fade-in duration-150">
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="export-modal-title" tabIndex={-1} className="w-[460px] bg-white dark:bg-slate-800 rounded border border-slate-300 dark:border-slate-700 shadow-xl p-5 flex flex-col gap-4 text-xs select-none">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="export-modal-title" tabIndex={-1} className="w-[460px] max-w-[95vw] max-h-[94vh] overflow-y-auto bg-white dark:bg-slate-800 rounded-2xl border border-slate-300 dark:border-slate-700 shadow-xl p-5 flex flex-col gap-4 text-xs select-none">
         {/* Modal Header */}
         <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-700">
           <div className="flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-100 text-sm">
@@ -273,15 +230,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose }) => 
         <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700">
           <button
             onClick={onClose}
-            disabled={isExporting || !Object.values(columns).some(Boolean) || (scope === 'selected' && selectedIds.size === 0)}
-            className="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
+            disabled={isExporting}
+            className="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {t('export.cancel')}
           </button>
           <button
             onClick={handleExport}
-            disabled={isExporting}
-            className="px-3.5 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 transition flex items-center gap-1.5 font-medium"
+            disabled={isExporting || !Object.values(columns).some(Boolean) || (scope === 'selected' && selectedIds.size === 0)}
+            className="px-3.5 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 transition flex items-center gap-1.5 font-medium disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {isExporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
             <span>{isExporting ? t('export.exporting') : t('export.save')}</span>

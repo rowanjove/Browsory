@@ -8,6 +8,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { tauriApi } from '../../services/tauri';
+import { openWebPage } from '../../services/openWebPage';
 import { VisitListItem } from '../../types';
 import { useAppStore } from '../../stores/useAppStore';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
@@ -17,7 +18,7 @@ import { formatRelativeTimestamp } from '../../utils/formatters';
 interface QuickSearchModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onOpenInApp?: (item: VisitListItem) => void;
+  onOpenInApp?: (item: VisitListItem, query: string) => void;
 }
 
 export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
@@ -100,8 +101,14 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
     }
   }, [selectedIndex, results]);
 
+  const openResult = (item: VisitListItem) => {
+    openWebPage(item.url);
+    onClose();
+  };
+
   // Keyboard navigation
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.target !== inputRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedIndex((prev) => (results.length > 0 ? (prev + 1) % results.length : 0));
@@ -117,15 +124,14 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         if (e.ctrlKey || e.metaKey) {
           // Open in App
           if (onOpenInApp) {
-            onOpenInApp(item);
+            onOpenInApp(item, resultsQuery);
           } else {
             setCurrentTab('history');
           }
           onClose();
         } else {
           // Open in Browser
-          tauriApi.openExternalUrl(item.url);
-          onClose();
+          openResult(item);
         }
       }
     }
@@ -144,7 +150,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
     >
       <div
         ref={dialogRef}
-        className="w-full max-w-2xl bg-white dark:bg-slate-800 rounded-lg shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden"
+        className="w-[94vw] max-w-2xl max-h-[80vh] flex flex-col bg-white dark:bg-slate-800 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
         role="dialog"
@@ -172,7 +178,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
               setSelectedIndex(0);
             }}
             placeholder={t('quickSearch.placeholder')}
-            className="flex-1 bg-transparent border-none outline-none text-slate-800 dark:text-slate-100 text-sm placeholder-slate-400 dark:placeholder-slate-500"
+            className="min-w-0 flex-1 bg-transparent border-none outline-none text-slate-800 dark:text-slate-100 text-sm placeholder-slate-400 dark:placeholder-slate-500"
           />
           {query && (
             <button
@@ -215,10 +221,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
                   ref={(el) => (resultRefs.current[idx] = el)}
                   role="option"
                   aria-selected={isSelected}
-                  onClick={() => {
-                    tauriApi.openExternalUrl(item.url);
-                    onClose();
-                  }}
+                  onClick={() => openResult(item)}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   className={`group flex items-center justify-between px-3.5 py-2.5 rounded-xl cursor-pointer transition-colors ${
                     isSelected
@@ -302,7 +305,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
               {t('quickSearch.appOpen')}
             </span>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="hidden sm:flex items-center gap-1">
             <Sparkles className="w-3 h-3 text-indigo-400" />
             <span>Browsory Spotlight</span>
           </div>

@@ -18,7 +18,7 @@ import { tauriApi } from '../../services/tauri';
 import { useAppStore } from '../../stores/useAppStore';
 import { useSecurityStore } from '../../stores/useSecurityStore';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
-import { BackupInfo, IntegrityReport } from '../../types';
+import { BackupHealthStatus, BackupInfo, BackupVerificationReport, IntegrityReport } from '../../types';
 import { LegacyArchiveRetirementCard } from './LegacyArchiveRetirementCard';
 import { useSensitiveAction } from '../../hooks/useSensitiveAction';
 
@@ -29,6 +29,9 @@ export const MaintenanceSettingsCard: React.FC = () => {
   const ui = (zh: string, en: string) => (language === 'en-US' ? en : zh);
 
   const [backups, setBackups] = useState<BackupInfo[]>([]);
+  const [backupHealth, setBackupHealth] = useState<BackupHealthStatus | null>(null);
+  const [verifyingBackupId, setVerifyingBackupId] = useState<number | null>(null);
+  const [verificationReport, setVerificationReport] = useState<BackupVerificationReport | null>(null);
   const [isBackingUp, setIsBackingUp] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [isVacuuming, setIsVacuuming] = useState(false);
@@ -90,10 +93,37 @@ export const MaintenanceSettingsCard: React.FC = () => {
 
   const loadBackups = async () => {
     try {
-      const list = await tauriApi.listBackups();
+      const [list, health] = await Promise.all([
+        tauriApi.listBackups(),
+        tauriApi.getBackupHealthStatus().catch(() => null),
+      ]);
       setBackups(list);
+      setBackupHealth(health);
     } catch (e) {
       console.error('Failed to load backups:', e);
+    }
+  };
+
+  const handleTrialVerifyBackup = async (b: BackupInfo) => {
+    setVerifyingBackupId(b.id);
+    setVerificationReport(null);
+    try {
+      const report = await tauriApi.verifyBackupCopy({ backupId: b.id });
+      setVerificationReport(report);
+      showToast(
+        ui(
+          `试恢复验证通过：${report.digest.total_visits} 条访问 / ${report.digest.exclusions_count} 条排除凭证（未修改当前主库）`,
+          `Trial restore passed: ${report.digest.total_visits} visits / ${report.digest.exclusions_count} exclusions (live vault untouched)`,
+        ),
+        'success',
+      );
+    } catch (err: any) {
+      showToast(
+        typeof err === 'string' ? err : err?.message || ui('试恢复验证失败', 'Trial restore verification failed'),
+        'error',
+      );
+    } finally {
+      setVerifyingBackupId(null);
     }
   };
 
@@ -395,6 +425,58 @@ export const MaintenanceSettingsCard: React.FC = () => {
         </div>
       )}
 
+      {/* Backup Health Alerts (T24: 24h freshness, disk capacity, corruption) */}
+      {backupHealth && backupHealth.warnings.length > 0 && (
+        <div className="rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/20 p-3 text-xs flex flex-col gap-1">
+          <div className="font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>{ui('灾备健康提醒', 'Disaster recovery health alerts')}</span>
+          </div>
+          {backupHealth.warnings.map((w, i) => (
+            <div key={i} className="text-amber-700 dark:text-amber-300">
+              • {w}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Trial Restore Verification Report (T24) */}
+      {verificationReport && (
+        <div className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/20 p-3 text-xs flex flex-col gap-1.5">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4" />
+              {ui(`试恢复验证通过 · ${verificationReport.backup_name}`, `Trial restore verified · ${verificationReport.backup_name}`)}
+            </span>
+            <button
+              type="button"
+              onClick={() => setVerificationReport(null)}
+              aria-label={ui('关闭验证报告', 'Close verification report')}
+              className="text-slate-400 hover:text-slate-600 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+            <div>{ui(`版本: v${verificationReport.schema_version}`, `Schema: v${verificationReport.schema_version}`)}</div>
+            <div>{ui(`访问: ${verificationReport.digest.total_visits}`, `Visits: ${verificationReport.digest.total_visits}`)}</div>
+            <div>{ui(`排除: ${verificationReport.digest.exclusions_count}`, `Excl: ${verificationReport.digest.exclusions_count}`)}</div>
+            <div>{ui(`归档: ${verificationReport.digest.archives_count}`, `Archives: ${verificationReport.digest.archives_count}`)}</div>
+          </div>
+          <div className="text-[11px] font-mono text-slate-500 truncate" title={verificationReport.db_sha256}>
+            DB SHA-256: {verificationReport.db_sha256.slice(0, 24)}…
+          </div>
+          <div className="text-[11px] text-slate-600 dark:text-slate-300">
+            {verificationReport.restore_boundary_note}
+          </div>
+          {verificationReport.warnings.map((w, i) => (
+            <div key={i} className="text-[11px] text-amber-700 dark:text-amber-300">
+              • {w}
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Backups List */}
       <div className="flex flex-col gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
         <div className="flex items-center justify-between">
@@ -444,6 +526,21 @@ export const MaintenanceSettingsCard: React.FC = () => {
                       </td>
                       <td className="py-2 px-3 text-right">
                         <div className="flex items-center justify-end gap-1 font-sans">
+                          <button
+                            type="button"
+                            onClick={() => void handleTrialVerifyBackup(b)}
+                            disabled={verifyingBackupId === b.id}
+                            className="px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                            title={ui('在隔离目录中试恢复并核验哈希与摘要（不影响主库）', 'Trial-verify in an isolated directory without touching live data')}
+                          >
+                            {verifyingBackupId === b.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <FileCheck className="w-3 h-3" />
+                            )}
+                            <span>{ui('试恢复', 'Verify')}</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => {

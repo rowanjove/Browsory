@@ -24,17 +24,31 @@ struct SnapshotBudget {
     bytes: u64,
 }
 impl SnapshotBudget {
+    fn claim(bytes: u64) -> AppResult<()> {
+        let mut used = SNAPSHOT_BYTES.load(Ordering::Acquire);
+        loop {
+            let total = used
+                .checked_add(bytes)
+                .filter(|total| *total <= MAX_TOTAL_SNAPSHOT_BYTES)
+                .ok_or_else(|| {
+                    AppError::Security(
+                        "内存快照总预算已用尽，请稍后重试；不会回退到明文磁盘副本".into(),
+                    )
+                })?;
+            match SNAPSHOT_BYTES.compare_exchange_weak(
+                used,
+                total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(current) => used = current,
+            }
+        }
+    }
+
     fn reserve(bytes: u64) -> AppResult<Self> {
-        SNAPSHOT_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|total| *total <= MAX_TOTAL_SNAPSHOT_BYTES)
-            })
-            .map_err(|_| {
-                AppError::Security(
-                    "内存快照总预算已用尽，请稍后重试；不会回退到明文磁盘副本".into(),
-                )
-            })?;
+        Self::claim(bytes)?;
         Ok(Self { bytes })
     }
 
@@ -47,17 +61,7 @@ impl SnapshotBudget {
             }
             return Ok(());
         }
-        let extra = new_bytes - self.bytes;
-        SNAPSHOT_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(extra)
-                    .filter(|total| *total <= MAX_TOTAL_SNAPSHOT_BYTES)
-            })
-            .map_err(|_| {
-                AppError::Security(
-                    "内存快照总预算已用尽，请稍后重试；不会回退到明文磁盘副本".into(),
-                )
-            })?;
+        Self::claim(new_bytes - self.bytes)?;
         self.bytes = new_bytes;
         Ok(())
     }
@@ -308,17 +312,13 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64) -> AppResult<Option<Vec<u8>>>
 }
 
 fn wal_checksum_bytes(big_endian: bool, data: &[u8], mut s0: u32, mut s1: u32) -> (u32, u32) {
-    for chunk in data.chunks_exact(8) {
+    let (words, _) = data.as_chunks::<4>();
+    let (pairs, _) = words.as_chunks::<2>();
+    for &[first, second] in pairs {
         let (x0, x1) = if big_endian {
-            (
-                u32::from_be_bytes(chunk[0..4].try_into().unwrap()),
-                u32::from_be_bytes(chunk[4..8].try_into().unwrap()),
-            )
+            (u32::from_be_bytes(first), u32::from_be_bytes(second))
         } else {
-            (
-                u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                u32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-            )
+            (u32::from_le_bytes(first), u32::from_le_bytes(second))
         };
         s0 = s0.wrapping_add(x0).wrapping_add(s1);
         s1 = s1.wrapping_add(x1).wrapping_add(s0);
@@ -783,6 +783,13 @@ pub fn cleanup_orphan_snapshots(app_dir: &Path, temp_base_dir: &Path) -> (usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_checksum_uses_the_header_byte_order() {
+        let words = [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0];
+        assert_eq!(wal_checksum_bytes(false, &words, 0, 0), (7, 14));
+        assert_eq!(wal_checksum_bytes(true, &words, 0, 0), (7 << 24, 14 << 24));
+    }
 
     #[test]
     fn memory_snapshot_includes_live_wal_is_stable_and_creates_no_app_files() {

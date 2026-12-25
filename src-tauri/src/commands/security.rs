@@ -6,8 +6,8 @@ use crate::security::master_key::{
     create_master_key_envelope, rewrap_master_key_envelope, unwrap_master_key_with_pin,
     unwrap_master_key_with_recovery, MasterKeyEnvelope,
 };
+use crate::security::session::VaultOperation;
 use crate::security::vault::VaultStatus;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -69,22 +69,16 @@ pub async fn retire_legacy_plaintext_backup(
 /// 2. Migrates legacy plaintext disk page archives into the encrypted SQLCipher database
 /// 3. Initiates periodic automated backup check in background
 pub fn post_unlock_lifecycle(db: &DbState) {
-    if let Ok(policy) = db.with_conn(repository::get_security_state) {
+    if let Ok(operation) = db.begin_operation() {
+        post_unlock_lifecycle_for_operation(db, operation);
+    }
+}
+
+fn post_unlock_lifecycle_for_operation(db: &DbState, operation: VaultOperation) {
+    if let Ok(policy) = operation.with_conn(repository::get_security_state) {
         crate::security::power::set_lock_on_sleep(policy.lock_on_sleep);
     }
-    if db
-        .vault
-        .envelope()
-        .map(|env| !env.recovery_key_confirmed)
-        .unwrap_or(true)
-    {
-        return;
-    }
     let state = db.clone();
-    let operation = match state.begin_operation() {
-        Ok(operation) => operation,
-        Err(_) => return,
-    };
     std::thread::spawn(move || {
         if operation.check().is_err() {
             return;
@@ -207,6 +201,7 @@ pub async fn get_vault_status(db: State<'_, DbState>) -> AppResult<VaultStatusIn
 
 #[tauri::command]
 pub async fn create_vault(password: String, db: State<'_, DbState>) -> Result<String, String> {
+    let password = zeroize::Zeroizing::new(password);
     let generation = db.vault.request_generation()?;
     let db = db.inner().clone();
     super::blocking::run(move || {
@@ -220,21 +215,12 @@ pub async fn create_vault(password: String, db: State<'_, DbState>) -> Result<St
 
 #[tauri::command]
 pub async fn unlock_vault(password: String, db: State<'_, DbState>) -> Result<bool, String> {
+    let password = zeroize::Zeroizing::new(password);
     let generation = db.vault.request_generation()?;
     let db = db.inner().clone();
     super::blocking::run(move || {
         db.vault
             .unlock_with_password_at_generation(&password, generation)?;
-        #[cfg(target_os = "windows")]
-        if db
-            .vault
-            .envelope()
-            .is_some_and(|env| env.recovery_key_confirmed)
-        {
-            if let Err(err) = db.vault.enroll_dpapi_on_unlocked() {
-                tracing::warn!("自动升级旧版口令保险库为本机密钥失败: {}", err);
-            }
-        }
         post_unlock_lifecycle(&db);
         Ok(true)
     })
@@ -247,12 +233,13 @@ pub async fn resume_passive_vault(
     pin: Option<String>,
     db: State<'_, DbState>,
 ) -> Result<crate::security::vault::PassiveResumeResult, String> {
+    let pin = pin.map(zeroize::Zeroizing::new);
     let generation = db.vault.request_generation()?;
     let db_inner = db.inner().clone();
     super::blocking::run(move || {
         let result = db_inner.vault.resume_passive_vault_at_generation(
             |conn| {
-                let now = Utc::now().timestamp_millis();
+                let now = jiff::Timestamp::now().as_millisecond();
                 let creds =
                     repository::get_security_credentials(conn).map_err(|e| e.to_string())?;
                 if !creds.pin_enabled {
@@ -261,8 +248,8 @@ pub async fn resume_passive_vault(
                 if creds.locked_until > now {
                     let rem = ((creds.locked_until - now + 999) / 1000).max(1);
                     let had_pin = pin
-                        .as_deref()
-                        .map(str::trim)
+                        .as_ref()
+                        .map(|s| s.trim())
                         .is_some_and(|value| !value.is_empty());
                     return Ok(crate::security::vault::PassivePinCheck::LockedOut {
                         remaining_secs: rem,
@@ -270,8 +257,8 @@ pub async fn resume_passive_vault(
                     });
                 }
                 let Some(pin_value) = pin
-                    .as_deref()
-                    .map(str::trim)
+                    .as_ref()
+                    .map(|s| s.trim())
                     .filter(|value| !value.is_empty())
                 else {
                     return Ok(crate::security::vault::PassivePinCheck::PinRequired);
@@ -314,21 +301,12 @@ pub async fn unlock_vault_with_recovery_key(
     recovery_key: String,
     db: State<'_, DbState>,
 ) -> Result<bool, String> {
+    let recovery_key = zeroize::Zeroizing::new(recovery_key);
     let generation = db.vault.request_generation()?;
     let db = db.inner().clone();
     super::blocking::run(move || {
         db.vault
             .unlock_with_recovery_key_at_generation(&recovery_key, generation)?;
-        #[cfg(target_os = "windows")]
-        if db
-            .vault
-            .envelope()
-            .is_some_and(|env| env.recovery_key_confirmed)
-        {
-            if let Err(err) = db.vault.enroll_dpapi_on_unlocked() {
-                tracing::warn!("通过恢复密钥解锁后自动绑定本机密钥失败: {}", err);
-            }
-        }
         post_unlock_lifecycle(&db);
         Ok(true)
     })
@@ -351,6 +329,8 @@ pub async fn change_vault_password(
     new_password: String,
     db: State<'_, DbState>,
 ) -> Result<(), String> {
+    let old_password = zeroize::Zeroizing::new(old_password);
+    let new_password = zeroize::Zeroizing::new(new_password);
     let db = db.inner().clone();
     super::blocking::run(move || db.vault.change_password(&old_password, &new_password))
         .await
@@ -362,20 +342,29 @@ pub async fn regenerate_vault_recovery_key(
     password: String,
     db: State<'_, DbState>,
 ) -> Result<String, String> {
+    let password = zeroize::Zeroizing::new(password);
+    let generation = db.vault.request_generation()?;
     let db = db.inner().clone();
-    super::blocking::run(move || db.vault.regenerate_unconfirmed_recovery_key(&password))
-        .await
-        .map_err(|error| error.to_string())?
+    super::blocking::run(move || {
+        db.vault
+            .regenerate_unconfirmed_recovery_key_at_generation(&password, generation)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn regenerate_passive_vault_recovery_key(
     db: State<'_, DbState>,
 ) -> Result<String, String> {
+    let generation = db.vault.request_generation()?;
     let db = db.inner().clone();
-    super::blocking::run(move || db.vault.regenerate_unconfirmed_recovery_key_from_session())
-        .await
-        .map_err(|error| error.to_string())?
+    super::blocking::run(move || {
+        db.vault
+            .regenerate_unconfirmed_recovery_key_from_session_at_generation(generation)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -383,14 +372,17 @@ pub async fn confirm_vault_recovery_key(
     recovery_key: String,
     db: State<'_, DbState>,
 ) -> Result<(), String> {
+    let recovery_key = zeroize::Zeroizing::new(recovery_key);
+    let generation = db.vault.request_generation()?;
     let db = db.inner().clone();
     super::blocking::run(move || {
-        if db.vault.confirm_recovery_key(&recovery_key)? {
-            #[cfg(target_os = "windows")]
-            if let Err(err) = db.vault.enroll_dpapi_on_unlocked() {
-                tracing::warn!("确认恢复密钥后自动绑定本机密钥失败: {}", err);
+        let confirmed = db
+            .vault
+            .confirm_recovery_key_at_generation(&recovery_key, generation)?;
+        if confirmed {
+            if let Ok(operation) = db.vault.begin_operation_at_generation(generation) {
+                post_unlock_lifecycle_for_operation(&db, operation);
             }
-            post_unlock_lifecycle(&db);
         }
         Ok(())
     })
@@ -403,6 +395,7 @@ pub async fn migrate_legacy_database(
     password: String,
     db: State<'_, DbState>,
 ) -> Result<String, String> {
+    let password = zeroize::Zeroizing::new(password);
     let generation = db.vault.request_generation()?;
     let db = db.inner().clone();
     super::blocking::run(move || {
@@ -427,7 +420,7 @@ fn hash_pin_with_salt(pin: &str, salt: &str) -> String {
 }
 
 fn calculate_exponential_lockout(new_fails: i64) -> (i64, String) {
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     if new_fails >= 15 {
         (
             now + 30 * 60 * 1000,
@@ -503,12 +496,13 @@ pub async fn get_security_state(db: State<'_, DbState>) -> AppResult<SecuritySta
 
 #[tauri::command]
 pub async fn verify_pin(pin: String, db: State<'_, DbState>) -> Result<bool, String> {
+    let pin = zeroize::Zeroizing::new(pin);
     let operation = db.begin_operation().map_err(|e| e.to_string())?;
     super::blocking::run(move || {
         operation.check().map_err(|error| error.to_string())?;
 
         let result = (|| {
-            let now = Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             let conn_arc = operation.connection().map_err(|e| e.to_string())?;
             let conn = conn_arc.lock().map_err(|e| e.to_string())?;
 
@@ -561,6 +555,8 @@ pub async fn set_or_change_pin(
     new_pin: String,
     db: State<'_, DbState>,
 ) -> Result<Option<String>, String> {
+    let old_pin = old_pin.map(zeroize::Zeroizing::new);
+    let new_pin = zeroize::Zeroizing::new(new_pin);
     let operation = db.begin_operation().map_err(|e| e.to_string())?;
     super::blocking::run(move || {
         operation.check().map_err(|error| error.to_string())?;
@@ -572,7 +568,7 @@ pub async fn set_or_change_pin(
             let conn = conn_arc.lock().map_err(|e| e.to_string())?;
             let creds = repository::get_security_credentials(&conn).map_err(|e| e.to_string())?;
 
-            let now = Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             ensure_pin_not_in_cooldown(creds.locked_until, now)?;
             let existing_envelope_json =
                 repository::get_master_key_envelope(&conn).map_err(|error| error.to_string())?;
@@ -582,7 +578,8 @@ pub async fn set_or_change_pin(
             // rollback, otherwise repeated PIN changes could bypass lockout.
             if creds.pin_enabled {
                 let old = old_pin
-                    .as_deref()
+                    .as_ref()
+                    .map(|s| s.as_str())
                     .ok_or_else(|| "请输入原 PIN 码以确认身份".to_string())?;
                 let is_valid = verify_pin_material(&creds, old, existing_envelope_json.as_deref())?;
                 if !is_valid {
@@ -608,7 +605,7 @@ pub async fn set_or_change_pin(
                             .map_err(|e| format!("解析主密钥信封失败: {}", e))?;
 
                         // Unwrap master key with old PIN
-                        let master_key = unwrap_master_key_with_pin(&envelope, &old)
+                        let master_key = unwrap_master_key_with_pin(&envelope, old.as_str())
                             .map_err(|_| "原 PIN 码校验失败，无法修改".to_string())?;
 
                         // Re-wrap envelope with new PIN (underlying Master Key stays constant)
@@ -622,7 +619,9 @@ pub async fn set_or_change_pin(
                         // Legacy PIN migration
                         let salt = creds.pin_salt.unwrap_or_default();
                         let expected = creds.pin_hash.unwrap_or_default();
-                        if expected.is_empty() || hash_pin_with_salt(&old, &salt) != expected {
+                        if expected.is_empty()
+                            || hash_pin_with_salt(old.as_str(), &salt) != expected
+                        {
                             return Err("原 PIN 码校验失败，无法修改".to_string());
                         }
 
@@ -711,7 +710,7 @@ fn reset_pin_with_recovery_on_conn(
     let master_key = unwrap_master_key_with_recovery(&envelope, recovery_key)
         .map_err(|_| "安全恢复密钥校验失败，无法重置 PIN 码".to_string())?;
 
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     rewrap_master_key_envelope(&mut envelope, &master_key, trimmed_new, now)?;
 
     let updated_json =
@@ -797,7 +796,7 @@ pub async fn disable_pin(current_pin: String, db: State<'_, DbState>) -> Result<
                 return Ok(());
             }
 
-            let now = Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             ensure_pin_not_in_cooldown(creds.locked_until, now)?;
 
             let envelope_json =
@@ -1067,9 +1066,25 @@ pub fn execute_backup_with_operation(
 
 /// Periodic automated background backup check
 pub fn check_and_run_auto_backup(db_state: &DbState) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static AUTO_BACKUP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    struct AutoBackupGuard;
+    impl Drop for AutoBackupGuard {
+        fn drop(&mut self) {
+            AUTO_BACKUP_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
     if !db_state.vault.is_unlocked() {
         return;
     }
+    if AUTO_BACKUP_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _in_flight_guard = AutoBackupGuard;
     let backups_dir = db_state.app_dir.join("backups");
     let operation = match db_state.begin_operation() {
         Ok(operation) => operation,
@@ -1092,7 +1107,7 @@ pub fn check_and_run_auto_backup(db_state: &DbState) {
             .unwrap_or(1)
             .clamp(1, 365);
 
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let interval_ms = interval_days.saturating_mul(24 * 60 * 60 * 1000);
 
         let last_backup_time: i64 = conn
@@ -1269,30 +1284,35 @@ fn restore_from_path(
         return Err(format!("备份文件已不存在于本地磁盘: {:?}", backup_path));
     }
 
-    // 1. Prepare master key if session is currently unlocked
+    // 1. Prepare master key if session is currently unlocked. Authoritative live carryover
+    // (exclusions, page forget tombstones, privacy rules, revocations) is captured atomically
+    // inside `before_replace_and_capture` right before closing the live session (fail-closed).
     let current_key_opt = db.vault.master_key();
     let current_envelope = db.vault.envelope();
 
     // 2. Perform safe restore flow:
-    // Notice: we only lock the database in `before_replace` callback AFTER all hashes,
-    // encryption keys, and database integrity checks pass successfully!
-    let (restored_key, restored_env) = crate::security::backup::restore_encrypted_backup_flow(
-        backup_path,
-        &db.app_dir,
-        password.as_ref().map(|value| value.as_str()),
-        recovery_key.as_ref().map(|value| value.as_str()),
-        current_key_opt.as_ref(),
-        current_envelope.as_ref(),
-        || {
-            // Safe lock hook: only close DB and drop file locks right before atomic replacement
-            replacement = Some(
-                db.vault
-                    .begin_replacement(operation)
-                    .map_err(|e| e.to_string())?,
-            );
-            Ok(())
-        },
-    )?;
+    // Notice: we only lock the database and capture final carryover in `before_replace_and_capture`
+    // AFTER all hashes, encryption keys, and database integrity checks pass successfully!
+    let (restored_key, restored_env) =
+        crate::security::backup::restore_encrypted_backup_flow_with_live_capture(
+            backup_path,
+            &db.app_dir,
+            password.as_ref().map(|value| value.as_str()),
+            recovery_key.as_ref().map(|value| value.as_str()),
+            current_key_opt.as_ref(),
+            current_envelope.as_ref(),
+            || {
+                let (rep, carryover) = db
+                    .vault
+                    .begin_replacement_with_capture(
+                        operation,
+                        crate::security::backup::capture_post_restore_carryover,
+                    )
+                    .map_err(|e| e.to_string())?;
+                replacement = Some(rep);
+                Ok(Some(carryover))
+            },
+        )?;
 
     // Keep the restored vault locked; candidate schema/integrity was already
     // checked before installation. Refresh in-memory metadata under lifecycle.
@@ -1304,7 +1324,11 @@ fn restore_from_path(
         .ok_or("恢复操作缺少生命周期所有权")?
         .finish_locked(restored_env);
     if can_auto_resume {
-        let _ = db.vault.ensure_passive_vault_unlocked();
+        if let Err(error) = db.vault.ensure_passive_vault_unlocked() {
+            return Ok(format!(
+                "加密备份已恢复，保险库保持保护状态，重新加载失败: {error}"
+            ));
+        }
         if db.vault.is_unlocked() {
             post_unlock_lifecycle(db);
         }
@@ -1451,6 +1475,69 @@ pub async fn export_database_backup(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Trial-restore verification of a backup copy in an isolated directory without touching live data (T24).
+#[tauri::command]
+pub async fn verify_backup_copy(
+    backup_id: Option<i64>,
+    file_path: Option<String>,
+    password: Option<String>,
+    recovery_key: Option<String>,
+    db: State<'_, DbState>,
+) -> Result<crate::security::backup::BackupVerificationReport, String> {
+    let password = password.map(zeroize::Zeroizing::new);
+    let recovery_key = recovery_key.map(zeroize::Zeroizing::new);
+    let operation = db.begin_operation().map_err(|e| e.to_string())?;
+    let db = db.inner().clone();
+    super::blocking::run(move || {
+        operation.check().map_err(|e| e.to_string())?;
+        let target_path = if let Some(id) = backup_id {
+            let backup = operation
+                .with_read_conn(|conn| repository::get_backup_by_id(conn, id))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("未找到 ID 为 {} 的备份记录", id))?;
+            PathBuf::from(backup.file_path)
+        } else if let Some(raw_path) = file_path {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                return Err("请提供要验证的备份 ID 或文件路径".into());
+            }
+            PathBuf::from(trimmed)
+        } else {
+            return Err("请提供要验证的备份 ID 或文件路径".into());
+        };
+        let current_key = db.vault.master_key();
+        let current_env = db.vault.envelope();
+        let report = crate::security::backup::verify_backup_copy(
+            &target_path,
+            password.as_ref().map(|s| s.as_str()),
+            recovery_key.as_ref().map(|s| s.as_str()),
+            current_key.as_ref(),
+            current_env.as_ref(),
+        )?;
+        operation.check().map_err(|e| e.to_string())?;
+        Ok(report)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Returns backup freshness (24h target), disk capacity, orphan and corruption health (T24).
+#[tauri::command]
+pub async fn get_backup_health_status(
+    db: State<'_, DbState>,
+) -> AppResult<crate::security::backup::BackupHealthStatus> {
+    let operation = db.begin_operation()?;
+    let app_dir = db.app_dir.clone();
+    super::blocking::run(move || {
+        operation.check()?;
+        let result = operation
+            .with_read_conn(|conn| crate::security::backup::inspect_backup_health(conn, &app_dir));
+        operation.check()?;
+        result
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -1669,7 +1756,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let vault = Arc::new(VaultManager::unlocked_fixture(root.clone()));
         let (envelope, _, _) =
-            create_master_key_envelope("1234", Utc::now().timestamp_millis()).unwrap();
+            create_master_key_envelope("1234", jiff::Timestamp::now().as_millisecond()).unwrap();
         let original_json = serde_json::to_string(&envelope).unwrap();
         vault
             .with_conn(|conn| {
@@ -1880,7 +1967,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let vault = Arc::new(VaultManager::unlocked_fixture(root.clone()));
         let (envelope, recovery_key, _) =
-            create_master_key_envelope("1234", Utc::now().timestamp_millis()).unwrap();
+            create_master_key_envelope("1234", jiff::Timestamp::now().as_millisecond()).unwrap();
         let original_json = serde_json::to_string(&envelope).unwrap();
         vault
             .with_conn(|conn| {
@@ -2212,7 +2299,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let vault = Arc::new(VaultManager::unlocked_fixture(root.clone()));
         let (envelope, _, _) =
-            create_master_key_envelope("1234", Utc::now().timestamp_millis()).unwrap();
+            create_master_key_envelope("1234", jiff::Timestamp::now().as_millisecond()).unwrap();
         let envelope_json = serde_json::to_string(&envelope).unwrap();
         vault
             .with_conn(|conn| {
@@ -2256,7 +2343,7 @@ mod tests {
             })
             .unwrap();
 
-        let cooldown = Utc::now().timestamp_millis() + 60_000;
+        let cooldown = jiff::Timestamp::now().as_millisecond() + 60_000;
         vault
             .with_conn(|conn| {
                 conn.execute(
@@ -2306,7 +2393,7 @@ mod tests {
             .with_conn(|conn| {
                 conn.execute(
                     "UPDATE app_security SET locked_until=?1",
-                    rusqlite::params![Utc::now().timestamp_millis() + 60_000],
+                    rusqlite::params![jiff::Timestamp::now().as_millisecond() + 60_000],
                 )?;
                 Ok(())
             })
@@ -2426,6 +2513,102 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn independent_passphrase_mode_survives_confirmation_and_both_unlock_commands() {
+        const PASSWORD: &str = "Synthetic-fixture-password";
+        let mut widened_mode = Vec::new();
+        for command in [
+            "confirm_vault_recovery_key",
+            "unlock_vault",
+            "unlock_vault_with_recovery_key",
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "browsory_independent_mode_ipc_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let vault = Arc::new(VaultManager::new(root.clone()));
+            let recovery = zeroize::Zeroizing::new(vault.create_vault(PASSWORD).unwrap());
+            assert!(!vault.envelope().unwrap().has_dpapi_wrap());
+            if command != "confirm_vault_recovery_key" {
+                assert!(vault.confirm_recovery_key(&recovery).unwrap());
+                vault.lock().unwrap();
+            }
+
+            let app = mock_builder()
+                .manage(fixture_state(&root, vault.clone()))
+                .invoke_handler(tauri::generate_handler![
+                    super::confirm_vault_recovery_key,
+                    super::regenerate_passive_vault_recovery_key,
+                    super::unlock_vault,
+                    super::unlock_vault_with_recovery_key,
+                    super::get_vault_status
+                ])
+                .build(mock_context(noop_assets()))
+                .unwrap();
+            let webview =
+                tauri::WebviewWindowBuilder::new(&app, "independent-mode-ipc", Default::default())
+                    .build()
+                    .unwrap();
+            if command == "confirm_vault_recovery_key" {
+                let before = vault.envelope().unwrap();
+                assert!(
+                    get_ipc_response(
+                        &webview,
+                        ipc_request(
+                            "regenerate_passive_vault_recovery_key",
+                            serde_json::json!({})
+                        ),
+                    )
+                    .is_err(),
+                    "independent mode requires a passphrase for recovery-key reissue"
+                );
+                assert_eq!(
+                    crate::security::envelope::VaultEnvelope::load_from_dir(&root)
+                        .unwrap()
+                        .unwrap(),
+                    before
+                );
+            }
+            let body = if command == "unlock_vault" {
+                serde_json::json!({"password": PASSWORD})
+            } else {
+                serde_json::json!({"recoveryKey": recovery.as_str()})
+            };
+            get_ipc_response(&webview, ipc_request(command, body)).unwrap();
+            let status = get_ipc_response(
+                &webview,
+                ipc_request("get_vault_status", serde_json::json!({})),
+            )
+            .unwrap()
+            .deserialize::<VaultStatusInfo>()
+            .unwrap();
+            assert_eq!(status.status, VaultStatus::Unlocked);
+            assert!(!status.recovery_key_pending);
+            let persisted = crate::security::envelope::VaultEnvelope::load_from_dir(&root)
+                .unwrap()
+                .unwrap();
+            let added_wrap = status.has_dpapi_wrap || persisted.has_dpapi_wrap();
+            assert!(vault.begin_operation().is_ok());
+            vault.lock().unwrap();
+            let headless_allowed = vault.open_headless_dpapi_session().is_ok();
+            vault.ensure_passive_vault_unlocked().unwrap();
+            if added_wrap || headless_allowed || vault.is_unlocked() {
+                widened_mode.push(command);
+            }
+            vault.lock().unwrap();
+            drop(webview);
+            drop(app);
+            drop(vault);
+            let _ = std::fs::remove_dir_all(root);
+        }
+        assert!(
+            widened_mode.is_empty(),
+            "independent mode expanded by {widened_mode:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn locked_passive_dpapi_vault_resets_pin_with_recovery_key_ipc() {
         let root = std::env::temp_dir().join(format!(
             "browsory_passive_pin_reset_ipc_{}",
@@ -2449,6 +2632,21 @@ mod tests {
             tauri::WebviewWindowBuilder::new(&app, "passive-pin-reset-ipc", Default::default())
                 .build()
                 .unwrap();
+
+        let before_confirmation = get_ipc_response(
+            &webview,
+            ipc_request("set_or_change_pin", serde_json::json!({"newPin": "2580"})),
+        )
+        .expect_err("PIN settings require vault recovery confirmation");
+        assert!(before_confirmation
+            .to_string()
+            .contains("保险库恢复密钥尚未确认"));
+        let vault_recovery = zeroize::Zeroizing::new(
+            vault
+                .regenerate_unconfirmed_recovery_key_from_session()
+                .unwrap(),
+        );
+        assert!(vault.confirm_recovery_key(&vault_recovery).unwrap());
 
         let rec_key = get_ipc_response(
             &webview,

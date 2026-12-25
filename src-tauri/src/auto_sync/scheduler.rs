@@ -1,4 +1,3 @@
-use chrono::{DateTime, Local, TimeZone};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tracing::{info, warn};
@@ -33,11 +32,11 @@ pub fn task_name(is_portable: bool, instance_id: &str) -> String {
 }
 
 pub fn format_local_start_boundary(timestamp_ms: i64) -> String {
-    let dt: DateTime<Local> = Local
-        .timestamp_millis_opt(timestamp_ms)
-        .single()
-        .unwrap_or_else(Local::now);
-    dt.format("%Y-%m-%dT%H:%M:%S").to_string()
+    jiff::Timestamp::from_millisecond(timestamp_ms)
+        .unwrap_or_else(|_| jiff::Timestamp::now())
+        .to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%dT%H:%M:%S")
+        .to_string()
 }
 
 pub fn xml_escape(input: &str) -> String {
@@ -158,23 +157,32 @@ fn run_schtasks(args: &[&str]) -> AppResult<std::process::Output> {
 fn decode_windows_output(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         return String::from_utf16_lossy(&units);
     }
     if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
             .collect();
         return String::from_utf16_lossy(&units);
     }
     // Check if UTF-16 LE without BOM (every second byte is 0 for ASCII tags)
     if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 && bytes.len().is_multiple_of(2) {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -262,6 +270,11 @@ pub fn create_or_update_task(
     interval_days: u32,
     start_boundary_ms: i64,
 ) -> AppResult<()> {
+    if !exe_path.is_file() {
+        return Err(AppError::System(
+            "无法注册计划任务，主程序文件不存在".into(),
+        ));
+    }
     let working_dir = exe_path
         .parent()
         .ok_or_else(|| AppError::System("无法定位主程序所在目录".into()))?;
@@ -439,6 +452,22 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn task_output_decodes_utf16_in_both_byte_orders() {
+        let text = "<Task>浏览足迹</Task>";
+        let little_endian = encode_utf16_le_bom(text);
+        let big_endian: Vec<_> = [0xFE, 0xFF]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(decode_windows_output(&little_endian), text);
+        assert_eq!(decode_windows_output(&little_endian[2..]), text);
+        assert_eq!(decode_windows_output(&big_endian), text);
+        assert_eq!(decode_windows_output(text.as_bytes()), text);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "writes to Windows Task Scheduler; run in an authorized isolated Windows environment"]
     fn windows_schtasks_create_query_path_repair_and_delete_roundtrip() {
         let root =
             std::env::temp_dir().join(format!("browsory_schtasks_e2e_{}", uuid::Uuid::new_v4()));
@@ -446,6 +475,10 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let fake_exe_1 = root.join("v1").join("Browsory.exe");
         let fake_exe_2 = root.join("v2").join("Browsory.exe");
+        for path in [&fake_exe_1, &fake_exe_2] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"non-executable scheduler registration fixture").unwrap();
+        }
         let task = format!(
             "Browsory_AutoHistorySync_Test_{}",
             uuid::Uuid::new_v4().simple()
@@ -460,7 +493,7 @@ mod tests {
         }
         let _cleanup = TaskCleanup(task.clone(), root.clone());
 
-        let boundary = chrono::Utc::now().timestamp_millis() + 30 * 86_400_000;
+        let boundary = jiff::Timestamp::now().as_millisecond() + 30 * 86_400_000;
         create_or_update_task(&task, &fake_exe_1, &temp_dir, 30, boundary).unwrap();
 
         let (health_ok, err_ok) = query_task_health(&task, &fake_exe_1, 30);

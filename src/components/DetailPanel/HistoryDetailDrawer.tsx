@@ -1,3 +1,4 @@
+import { openWebPage } from '../../services/openWebPage';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
@@ -20,11 +21,12 @@ import {
   Loader2,
   Activity,
   BookOpen,
+  Trash2,
 } from 'lucide-react';
 import { useHistoryStore } from '../../stores/useHistoryStore';
 import { useAppStore } from '../../stores/useAppStore';
 import { tauriApi } from '../../services/tauri';
-import { LinkHealthStatus } from '../../types';
+import { ForgetPreview, LinkHealthStatus } from '../../types';
 import { OfflineReaderModal } from './OfflineReaderModal';
 import { createRequestSequence } from '../../services/requestSequence';
 import { formatDurationCompact } from '../../utils/formatters';
@@ -41,6 +43,7 @@ export const HistoryDetailDrawer: React.FC = () => {
     toggleFavoriteUrl,
     addTagToUrl,
     removeTagFromUrl,
+    fetchHistory,
   } = useHistoryStore();
   const { showToast, t, setCurrentTab, language } = useAppStore();
   const ui = (zh: string, en: string) => (language === 'en-US' ? en : zh);
@@ -53,12 +56,26 @@ export const HistoryDetailDrawer: React.FC = () => {
   const [healthError, setHealthError] = useState<string | null>(null);
   const healthSequence = useRef(createRequestSequence());
   const [isOfflineReaderOpen, setIsOfflineReaderOpen] = useState(false);
+  const [forgetPreview, setForgetPreview] = useState<ForgetPreview | null>(null);
+  const [forgetIncludeVariants, setForgetIncludeVariants] = useState(false);
+  const [forgetDeleteRetainedRefs, setForgetDeleteRetainedRefs] = useState(true);
+  const [isPreviewingForget, setIsPreviewingForget] = useState(false);
+  const [isCommittingForget, setIsCommittingForget] = useState(false);
+  const [forgetError, setForgetError] = useState<string | null>(null);
+  const forgetSequence = useRef(createRequestSequence());
 
   useEffect(() => {
     const request = healthSequence.current.next();
+    forgetSequence.current.next();
     setLinkHealth(null);
     setHealthError(null);
     setIsCheckingHealth(false);
+    setForgetPreview(null);
+    setForgetError(null);
+    setForgetIncludeVariants(false);
+    setForgetDeleteRetainedRefs(true);
+    setIsPreviewingForget(false);
+    setIsCommittingForget(false);
     if (!detailData?.url_id) return;
     const urlId = detailData.url_id;
     void tauriApi.getLinkHealth(urlId)
@@ -97,7 +114,7 @@ export const HistoryDetailDrawer: React.FC = () => {
   const handleOpenWayback = () => {
     if (!detailData?.url) return;
     const wayback = `https://web.archive.org/web/*/${encodeURI(detailData.url)}`;
-    tauriApi.openExternalUrl(wayback);
+    openWebPage(wayback);
   };
 
   if (detailVisitId === null) return null;
@@ -154,6 +171,94 @@ export const HistoryDetailDrawer: React.FC = () => {
     }
   };
 
+  const handleLoadForgetPreview = async (
+    includeVariants = forgetIncludeVariants,
+    deleteRetainedRefs = forgetDeleteRetainedRefs
+  ) => {
+    if (!detailData) return;
+    const targetUrlId = detailData.url_id;
+    const request = forgetSequence.current.next();
+    // Always invalidate any previously fetched preview immediately so a failed or
+    // in-flight scope change can never submit a stale token for a broader URL set.
+    setForgetPreview(null);
+    setIsPreviewingForget(true);
+    setForgetError(null);
+    try {
+      const preview = await tauriApi.previewForget(targetUrlId, includeVariants, deleteRetainedRefs);
+      if (!forgetSequence.current.isCurrent(request)) return;
+      if (
+        preview.url_id !== targetUrlId ||
+        preview.include_variants !== includeVariants ||
+        preview.delete_retained_references !== deleteRetainedRefs
+      ) {
+        setForgetPreview(null);
+        setForgetError(ui('预览范围与当前选项不匹配，请重试预览', 'Preview scope mismatch; please retry'));
+        return;
+      }
+      setForgetPreview(preview);
+    } catch (err: any) {
+      if (forgetSequence.current.isCurrent(request)) {
+        setForgetPreview(null);
+        setForgetError(typeof err === 'string' ? err : err?.message || ui('生成遗忘预览失败', 'Failed to build forget preview'));
+      }
+    } finally {
+      if (forgetSequence.current.isCurrent(request)) {
+        setIsPreviewingForget(false);
+      }
+    }
+  };
+
+  const isForgetPreviewCurrent = Boolean(
+    forgetPreview &&
+      detailData &&
+      forgetPreview.url_id === detailData.url_id &&
+      forgetPreview.include_variants === forgetIncludeVariants &&
+      forgetPreview.delete_retained_references === forgetDeleteRetainedRefs
+  );
+
+  const handleCommitForget = async () => {
+    if (!isForgetPreviewCurrent || !forgetPreview || !detailData || isCommittingForget || isPreviewingForget) return;
+    const request = forgetSequence.current.next();
+    const token = forgetPreview.preview_token;
+    const expectedUrlId = detailData.url_id;
+    const expectedIncludeVariants = forgetIncludeVariants;
+    const expectedDeleteRetainedRefs = forgetDeleteRetainedRefs;
+    const isStillTarget = () =>
+      forgetSequence.current.isCurrent(request) &&
+      useHistoryStore.getState().detailData?.url_id === expectedUrlId;
+    setIsCommittingForget(true);
+    setForgetError(null);
+    try {
+      const res = await tauriApi.commitForget(
+        token,
+        expectedUrlId,
+        expectedIncludeVariants,
+        expectedDeleteRetainedRefs
+      );
+      showToast(
+        ui(
+          `已彻底遗忘此页：清除 ${res.visits_deleted} 条访问、${res.archives_deleted} 份归档并记录 ${res.exclusions_recorded} 条排除凭证`,
+          `Page forgotten: removed ${res.visits_deleted} visits, ${res.archives_deleted} archives, and recorded ${res.exclusions_recorded} exclusions`
+        ),
+        'success'
+      );
+      if (isStillTarget()) {
+        setForgetPreview(null);
+        closeDetail();
+      }
+      await fetchHistory(true);
+    } catch (err: any) {
+      if (isStillTarget()) {
+        setForgetError(typeof err === 'string' ? err : err?.message || ui('彻底遗忘失败，请重新预览', 'Forget failed; please preview again'));
+        setForgetPreview(null);
+      }
+    } finally {
+      if (forgetSequence.current.isCurrent(request)) {
+        setIsCommittingForget(false);
+      }
+    }
+  };
+
   return (
     <aside className="w-96 max-w-[calc(100vw-1rem)] bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 flex flex-col h-full shadow-xl z-20 shrink-0 text-xs animate-in slide-in-from-right duration-150 max-[1100px]:absolute max-[1100px]:inset-y-0 max-[1100px]:right-0 max-[1100px]:h-full">
       {/* Header */}
@@ -195,7 +300,7 @@ export const HistoryDetailDrawer: React.FC = () => {
           {/* Quick Actions & Favorite Button */}
           <div className="flex items-center gap-2">
             <button
-              onClick={() => tauriApi.openExternalUrl(detailData.url)}
+              onClick={() => openWebPage(detailData.url)}
               className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400 rounded hover:bg-blue-100 dark:hover:bg-blue-900 transition font-medium cursor-pointer"
             >
               <ExternalLink className="w-3.5 h-3.5" />
@@ -416,6 +521,91 @@ export const HistoryDetailDrawer: React.FC = () => {
               <BookOpen className="w-3.5 h-3.5 text-blue-500" />
               <span>{ui('本地阅读索引与记录', 'Local reading index & archive')}</span>
             </button>
+
+            {/* Atomic Forget Page Preview & Commit */}
+            <div className="pt-1 border-t border-slate-200/80 dark:border-slate-700/60 flex flex-col gap-2">
+              {!forgetPreview ? (
+                <button
+                  type="button"
+                  disabled={isPreviewingForget}
+                  onClick={() => void handleLoadForgetPreview(forgetIncludeVariants)}
+                  className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/60 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-700 dark:text-rose-300 transition font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {isPreviewingForget ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{ui('彻底遗忘此页（含预览）', 'Forget page (preview first)')}</span>
+                </button>
+              ) : (
+                <div className="p-2.5 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/40 flex flex-col gap-2 text-[11px]">
+                  <div className="font-semibold text-rose-800 dark:text-rose-200">
+                    {ui('确认彻底遗忘此页？', 'Confirm forgetting this page?')}
+                  </div>
+                  <p className="text-rose-700/90 dark:text-rose-300/90 leading-relaxed">
+                    {ui(
+                      `将原子清除 ${forgetPreview.url_count} 个 URL、${forgetPreview.visit_count} 条访问、${forgetPreview.favorite_count} 条收藏、${forgetPreview.tag_link_count} 条标签、${forgetPreview.archive_count} 份旧归档、${forgetPreview.document_version_count} 个文档版本（${forgetPreview.asset_blob_count} 个附件块）、${forgetPreview.embedding_count + forgetPreview.embedding_v2_count} 条向量、${forgetPreview.topic_suggestion_count} 条主题建议，以及 ${forgetPreview.workspace_item_count} 条工作区引用与 ${forgetPreview.qa_reference_count} 条 AI 问答引用，并写入排除与墓碑凭证。`,
+                      `Atomically removes ${forgetPreview.url_count} URL(s), ${forgetPreview.visit_count} visit(s), ${forgetPreview.favorite_count} favorite(s), ${forgetPreview.tag_link_count} tag(s), ${forgetPreview.archive_count} legacy archive(s), ${forgetPreview.document_version_count} document version(s) (${forgetPreview.asset_blob_count} asset blob(s)), ${forgetPreview.embedding_count + forgetPreview.embedding_v2_count} embedding(s), ${forgetPreview.topic_suggestion_count} topic suggestion(s), plus ${forgetPreview.workspace_item_count} workspace reference(s) and ${forgetPreview.qa_reference_count} AI Q&A reference(s), and records exclusions & tombstones.`
+                    )}
+                  </p>
+                  <label className="flex items-center gap-1.5 text-rose-800 dark:text-rose-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={forgetIncludeVariants}
+                      disabled={isPreviewingForget || isCommittingForget}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setForgetIncludeVariants(checked);
+                        void handleLoadForgetPreview(checked, forgetDeleteRetainedRefs);
+                      }}
+                    />
+                    <span>{ui('同时清除同规范化 URL 变体', 'Also include normalized URL variants')}</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 text-rose-800 dark:text-rose-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={forgetDeleteRetainedRefs}
+                      disabled={isPreviewingForget || isCommittingForget}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setForgetDeleteRetainedRefs(checked);
+                        void handleLoadForgetPreview(forgetIncludeVariants, checked);
+                      }}
+                    />
+                    <span>{ui('同时删除工作区引文与 AI 问答引用（取消仅解除来源关联）', 'Also delete workspace quotes & AI Q&A references (uncheck to detach only)')}</span>
+                  </label>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={isCommittingForget || isPreviewingForget || !isForgetPreviewCurrent}
+                      onClick={() => void handleCommitForget()}
+                      className="flex-1 py-1.5 px-2.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-medium transition cursor-pointer disabled:opacity-50"
+                    >
+                      {isCommittingForget
+                        ? ui('正在清除...', 'Forgetting...')
+                        : ui('确认彻底遗忘', 'Confirm forget')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isCommittingForget}
+                      onClick={() => {
+                        setForgetPreview(null);
+                        setForgetError(null);
+                      }}
+                      className="py-1.5 px-2.5 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      {ui('取消', 'Cancel')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {forgetError && (
+                <div className="text-[11px] text-rose-600 dark:text-rose-400 break-words">
+                  {forgetError}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Context Nearby Visits Stream */}

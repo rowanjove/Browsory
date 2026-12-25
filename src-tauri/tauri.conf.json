@@ -1,9 +1,10 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Browsory",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "com.browsory.desktop",
   "build": {
+    "windows": { "staticVCRuntime": true },
     "frontendDist": "../dist",
     "devUrl": "http://127.0.0.1:1420",
     "beforeDevCommand": "pnpm dev",
@@ -22,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: asset: http://asset.localhost; connect-src 'self' https: http: ipc:;"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {
@@ -34,6 +35,7 @@
       "../NOTICE": "licenses/NOTICE",
       "../docs/THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
       "openssl/LICENSE.txt": "licenses/OpenSSL-LICENSE.txt",
+      "openssl/provenance.json": "licenses/OpenSSL-PROVENANCE.json",
       "../docs/licenses/sqlcipher-src/LICENSE": "licenses/SQLCipher-LICENSE",
       "../docs/licenses/sqlcipher-src/LICENSE-sqlcipher": "licenses/LICENSE-sqlcipher",
       "../docs/licenses/sqlcipher-src/LICENSE-libtomcrypt": "licenses/LICENSE-libtomcrypt",

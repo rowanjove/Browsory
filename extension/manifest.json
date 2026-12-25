@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Browsory Active-Tab Archiver",
+  "version": "0.5.0",
+  "description": "Explicit user-gesture offline page archiver for Browsory (requires paired local Native Messaging host; not bundled with the desktop installer). Uses activeTab + scripting + nativeMessaging only; never crawls or reads history in the background.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "action": {
+    "default_title": "Save current page to Browsory",
+    "default_popup": "popup.html"
+  }
+}

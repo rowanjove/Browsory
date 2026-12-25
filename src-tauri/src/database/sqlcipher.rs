@@ -177,9 +177,9 @@ pub fn open_encrypted_database_with_cache(
 
     let conn = open_verified_encrypted_connection(db_path, master_key, flags)?;
 
-    // 4. Standard secure SQLite configurations + bounded WAL & page cache for large archives
+    // 4. Standard secure SQLite configurations + WAL + FULL durability (ADR 05) & bounded cache
     let _journal_mode: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "cache_size", cache_kib)?;
     let _wal_limit: i64 = conn.query_row(

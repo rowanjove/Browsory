@@ -255,7 +255,7 @@ where
     check()?;
     let total: u64 = files.iter().map(|file| file.bytes.len() as u64).sum();
     tx.execute("INSERT INTO legacy_archive_migrations(page_uuid,manifest_sha256,file_count,total_bytes,verified_at) VALUES(?1,?2,?3,?4,?5)",
-        params![uuid,digest,files.len() as u64,total,chrono::Utc::now().timestamp_millis()])?;
+        params![uuid,digest,files.len() as u64,total,jiff::Timestamp::now().as_millisecond()])?;
     tx.commit()?;
     Ok(true)
 }

@@ -140,6 +140,13 @@ impl VaultSession {
     }
 
     pub(super) fn close(&self) -> AppResult<()> {
+        self.close_with_capture(|_| Ok(()))
+    }
+
+    pub(super) fn close_with_capture<T, F>(&self, capture: F) -> AppResult<T>
+    where
+        F: FnOnce(&Connection) -> AppResult<T>,
+    {
         self.revoke();
         let mut operations = self.operations.lock().unwrap_or_else(|e| e.into_inner());
         while !operations.is_empty() {
@@ -161,21 +168,24 @@ impl VaultSession {
             }
         }
         let mut slot = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut conn) = slot.take() {
-            // Revocation has drained all business work. Final WAL maintenance
-            // must be allowed to finish even though this session is cancelled.
-            conn.progress_handler(0, None::<fn() -> bool>)?;
-            // Existing writes finish or roll back before this guard is available.
-            let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                r.get::<_, i64>(0)
-            });
-            let close = conn.close().map_err(|(_, error)| AppError::Database(error));
-            close?;
-            if checkpoint? != 0 {
-                return Err(AppError::Security("连接已关闭，但 WAL 未能完整合并".into()));
-            }
+        let Some(mut conn) = slot.take() else {
+            return Err(AppError::VaultLocked(
+                "活跃数据库连接不可用，无法捕获恢复前状态".into(),
+            ));
+        };
+        // Revocation has drained all business work. Final carryover capture and WAL maintenance
+        // must be allowed to finish even though this session is cancelled.
+        conn.progress_handler(0, None::<fn() -> bool>)?;
+        let capture_res = capture(&conn);
+        let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        });
+        let close = conn.close().map_err(|(_, error)| AppError::Database(error));
+        close?;
+        if checkpoint? != 0 {
+            return Err(AppError::Security("连接已关闭，但 WAL 未能完整合并".into()));
         }
-        Ok(())
+        capture_res
     }
 }
 
@@ -316,6 +326,9 @@ impl VaultOperation {
     }
     pub fn check(&self) -> AppResult<()> {
         self.session.check()
+    }
+    pub fn session_generation(&self) -> u64 {
+        self.session.revocation.load(Ordering::Acquire)
     }
     pub fn connection(&self) -> AppResult<ConnectionHandle> {
         self.session.handle()

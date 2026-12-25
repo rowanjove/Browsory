@@ -39,7 +39,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v3
         with:
-          version: '12.3.4'
+          version: '12.30.1'
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -58,6 +58,10 @@ jobs:
           $flags = "--remap-path-prefix=$workspace=." + $separator + "--remap-path-prefix=$cargoRegistry=.cargo/registry/src"
           [IO.File]::AppendAllText($env:GITHUB_ENV, "CARGO_ENCODED_RUSTFLAGS=$flags`n", [Text.UTF8Encoding]::new($false))
 
+      - name: Bind the verified Windows OpenSSL build inputs
+        shell: pwsh
+        run: ./scripts/windows-openssl-build-inputs.ps1 -GitHubEnvironmentFile $env:GITHUB_ENV
+
       - name: Rust Cache
         uses: swatinem/rust-cache@v2
         with:
@@ -69,8 +73,13 @@ jobs:
       - name: Build frontend
         run: pnpm build
 
-      - name: Audit dependencies
-        run: pnpm audit --audit-level high
+      - uses: ./.github/actions/dependency-evidence
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: release-dependency-evidence
+          path: ${{ runner.temp }}/browsory-dependencies/
+          if-no-files-found: error
 
       - name: Validate Rust formatting
         working-directory: src-tauri
@@ -84,11 +93,19 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked --all-targets -- --test-threads=2
 
+      - name: Verify the release profile uses the pinned SQLCipher provider
+        shell: pwsh
+        working-directory: src-tauri
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'browsory-release-sqlcipher'
+          cargo run --locked --release --example vault_performance -- 1000 $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'SQLCipher release workload failed' }
+          ../scripts/verify-sqlcipher-provider.ps1 -Report (Join-Path $fixture 'report.json')
+
       - name: Build Tauri Desktop Application
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STATIC_VCRUNTIME: 'true'
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Browsory ${{ github.ref_name }}'

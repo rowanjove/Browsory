@@ -3,6 +3,7 @@ import { Power } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { tauriApi } from '../../services/tauri';
 import { useAppStore } from '../../stores/useAppStore';
+import { useSecurityStore } from '../../stores/useSecurityStore';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 
 interface CloseConfirmModalProps {
@@ -12,6 +13,7 @@ interface CloseConfirmModalProps {
 
 export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ isOpen, onClose }) => {
   const { showToast, t } = useAppStore();
+  const canRememberChoice = useSecurityStore((s) => !s.isLocked && s.vaultStatus === 'unlocked');
   const [remember, setRemember] = useState(false);
   const [busy, setBusy] = useState(false);
   const dialogRef = useDialogFocus<HTMLDivElement>({ isOpen, onClose });
@@ -19,7 +21,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ isOpen, on
   if (!isOpen) return null;
 
   const persist = async (value: 'tray' | 'quit') => {
-    if (!remember) return;
+    if (!remember || !canRememberChoice) return;
     try {
       await tauriApi.setSetting('close_behavior', value);
     } catch (err) {
@@ -61,15 +63,17 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ isOpen, on
           </p>
         </div>
 
-        <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-          <input
-            type="checkbox"
-            checked={remember}
-            onChange={(e) => setRemember(e.target.checked)}
-            className="rounded border-slate-300"
-          />
-          {t('dialogs.remember')}
-        </label>
+        {canRememberChoice && (
+          <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+              className="rounded border-slate-300"
+            />
+            {t('dialogs.remember')}
+          </label>
+        )}
 
         <div className="flex justify-end gap-2">
           <button

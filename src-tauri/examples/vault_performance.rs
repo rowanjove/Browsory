@@ -2,7 +2,6 @@
 //! cargo run --release --example vault_performance -- 1000000 <new-output-dir>
 use app_lib::{
     database::{
-        encrypt_migration::create_vault_database,
         migrations::run_migrations,
         models::HistoryFilter,
         repository::{get_analytics_summary, get_or_create_source, query_history},
@@ -74,9 +73,17 @@ fn exercise(
     let app = root.join(name);
     fs::create_dir(&app)?;
     let (key, envelope): (Option<MasterKey>, Option<VaultEnvelope>) = if encrypted {
-        let (env, _, key) = timed(metrics, "encrypted.create_and_kdf", || {
-            Ok(create_vault_database(&app, PASSWORD)?)
+        let vault = VaultManager::new(app.clone());
+        let recovery = zeroize::Zeroizing::new(timed(metrics, "encrypted.create_and_kdf", || {
+            Ok(vault.create_vault(PASSWORD)?)
+        })?);
+        timed(metrics, "encrypted.confirm_recovery", || {
+            assert!(vault.confirm_recovery_key(&recovery)?);
+            Ok(())
         })?;
+        let key = vault.master_key().ok_or("fixture master key missing")?;
+        let env = vault.envelope().ok_or("fixture envelope missing")?;
+        vault.lock()?;
         (Some(key), Some(env))
     } else {
         (None, None)
@@ -248,6 +255,9 @@ fn exercise(
     let sqlcipher_version: Option<String> = conn
         .query_row("PRAGMA cipher_version", [], |r| r.get(0))
         .optional()?;
+    let cipher_provider_version: Option<String> = conn
+        .query_row("PRAGMA cipher_provider_version", [], |r| r.get(0))
+        .optional()?;
     let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
     assert_eq!(busy, 0);
     drop(conn);
@@ -284,7 +294,7 @@ fn exercise(
         assert!(check_encrypted_integrity(&c)?);
     }
     Ok(
-        json!({"mode":name,"sqlite_version":sqlite_version,"sqlcipher_version":sqlcipher_version,"initial_import":imported,"overlap_import":overlap,"uses_record_spool":uses_record_spool,"database_bytes":fs::metadata(path)?.len(),"snapshot_visits":snapshot_rows,"analytics":analytics,"package":backup_result}),
+        json!({"mode":name,"sqlite_version":sqlite_version,"sqlcipher_version":sqlcipher_version,"cipher_provider_version":cipher_provider_version,"initial_import":imported,"overlap_import":overlap,"uses_record_spool":uses_record_spool,"database_bytes":fs::metadata(path)?.len(),"snapshot_visits":snapshot_rows,"analytics":analytics,"package":backup_result}),
     )
 }
 fn main() -> Result<()> {

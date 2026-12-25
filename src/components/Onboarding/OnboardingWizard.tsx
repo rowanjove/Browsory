@@ -16,7 +16,9 @@ import {
 import { tauriApi } from '../../services/tauri';
 import { useSecurityStore } from '../../stores/useSecurityStore';
 import { useAppStore } from '../../stores/useAppStore';
+import { useHistoryStore } from '../../stores/useHistoryStore';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
+import { useSensitiveAction } from '../../hooks/useSensitiveAction';
 import { DiscoveredProfile } from '../../types';
 import { AppLogo } from '../Common/AppLogo';
 
@@ -27,19 +29,25 @@ interface OnboardingWizardProps {
 
 type Step = 'welcome' | 'discovery' | 'security' | 'ready';
 
+const profileKey = (profile: DiscoveredProfile) =>
+  JSON.stringify([profile.browser, profile.profile_id, profile.history_path]);
+
 export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   isOpen,
   onComplete,
 }) => {
   const { showToast, t, language } = useAppStore();
   const ui = (zh: string, en: string) => (language === 'en-US' ? en : zh);
-  const { setOrChangePin, triggerSyncAll } = useSecurityStore();
+  const { setOrChangePin } = useSecurityStore();
 
   const [currentStep, setCurrentStep] = useState<Step>('welcome');
   const [profiles, setProfiles] = useState<DiscoveredProfile[]>([]);
+  const [selectedProfiles, setSelectedProfiles] = useState<Set<string>>(new Set());
   const [isScanning, setIsScanning] = useState(false);
+  const [scanFailed, setScanFailed] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncedCount, setSyncedCount] = useState<number | null>(null);
+  const captureDiscoveryAction = useSensitiveAction(isOpen && currentStep === 'discovery');
 
   // PIN settings state
   const [pin, setPin] = useState('');
@@ -69,24 +77,57 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const loadProfiles = async () => {
     setIsScanning(true);
+    setScanFailed(false);
+    setSelectedProfiles(new Set());
+    setSyncedCount(null);
     try {
+      const assertCurrent = captureDiscoveryAction();
       const list = await tauriApi.scanBrowsers();
+      assertCurrent();
       setProfiles(list);
     } catch (e) {
       console.error('Failed to scan browsers during onboarding:', e);
+      setProfiles([]);
+      setScanFailed(true);
     } finally {
       setIsScanning(false);
     }
   };
 
   const handleStartInitialSync = async () => {
+    const chosen = profiles.filter((profile) => selectedProfiles.has(profileKey(profile)));
+    if (!chosen.length || isSyncing) return;
+    const assertCurrent = captureDiscoveryAction();
     setIsSyncing(true);
     try {
-      const count = await triggerSyncAll();
-      setSyncedCount(count);
-      showToast(ui(`首次数据同步成功，新增 ${count} 条历史足迹`, `Initial sync complete: added ${count} history records`), 'success');
-    } catch (err: any) {
-      showToast(typeof err === 'string' ? err : ui('部分浏览器可能处于开启状态，跳过锁定的文件', 'Some browser files may be locked and were skipped'), 'warning');
+      let inserted = 0;
+      const failed = new Set<string>();
+      for (const profile of chosen) {
+        assertCurrent();
+        try {
+          const result = await tauriApi.importDiscoveredHistory(profile);
+          assertCurrent();
+          if (result.status !== 'success') {
+            failed.add(profileKey(profile));
+          } else {
+            inserted += result.inserted_count;
+          }
+        } catch {
+          assertCurrent();
+          failed.add(profileKey(profile));
+        }
+      }
+      setSyncedCount(inserted);
+      setSelectedProfiles(failed);
+      if (failed.size) {
+        showToast(
+          ui(`导入 ${inserted} 条，${failed.size} 个配置失败。可重试已选配置。`, `Imported ${inserted} records. ${failed.size} profiles failed and remain selected for retry.`),
+          'warning'
+        );
+      }
+      if (inserted > 0) void useHistoryStore.getState().fetchHistory(true);
+    } catch {
+      // Closing or locking this step invalidates the remaining selections.
     } finally {
       setIsSyncing(false);
     }
@@ -272,7 +313,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                   {ui('自动发现本地浏览器', 'Discover installed browsers')}
                 </h2>
                 <p className="text-sm text-slate-500 dark:text-slate-400">
-                  {ui('系统已扫描本机，检测到以下浏览器配置文件：', 'Detected browser profiles on this machine:')}
+                  {ui('选择要导入一次的浏览器配置。可以跳过此步。', 'Select the browser profiles to import once, or skip this step.')}
                 </p>
               </div>
 
@@ -280,6 +321,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 <div className="p-12 flex flex-col items-center justify-center gap-3 text-slate-400">
                   <RefreshCw className="w-6 h-6 animate-spin text-blue-500" />
                   <span className="text-xs">{ui('正在探测系统中安装的浏览器与 Profile...', 'Scanning installed browsers and profiles...')}</span>
+                </div>
+              ) : scanFailed ? (
+                <div className="flex items-center justify-between gap-3 text-sm">
+                  <p role="alert">{ui('读取浏览器配置失败。', 'Could not read browser profiles.')}</p>
+                  <button type="button" onClick={loadProfiles} className="text-blue-600 dark:text-blue-400 underline">
+                    {t('common.retry')}
+                  </button>
                 </div>
               ) : profiles.length === 0 ? (
                 <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs text-slate-500">
@@ -290,12 +338,28 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 </div>
               ) : (
                 <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
-                  {profiles.map((p, idx) => (
-                    <div
-                      key={idx}
-                      className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 flex items-center justify-between"
+                  {profiles.map((p) => (
+                    <label
+                      key={profileKey(p)}
+                      className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 flex items-center justify-between cursor-pointer"
                     >
                       <div className="flex items-center gap-3 min-w-0 pr-2">
+                        <input
+                          type="checkbox"
+                          disabled={isSyncing}
+                          checked={selectedProfiles.has(profileKey(p))}
+                          aria-label={ui(`选择 ${p.browser} ${p.profile_name}`, `Select ${p.browser} ${p.profile_name}`)}
+                          onChange={(event) => {
+                            const checked = event.currentTarget.checked;
+                            const key = profileKey(p);
+                            setSelectedProfiles((previous) => {
+                              const next = new Set(previous);
+                              if (checked) next.add(key);
+                              else next.delete(key);
+                              return next;
+                            });
+                          }}
+                        />
                         <div className="w-8 h-8 rounded-xl bg-blue-100/60 dark:bg-blue-950/60 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0 font-bold text-xs uppercase">
                           {p.browser.slice(0, 2)}
                         </div>
@@ -319,7 +383,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                           {(p.history_size_bytes / (1024 * 1024)).toFixed(1)} MB
                         </span>
                       </div>
-                    </div>
+                    </label>
                   ))}
                 </div>
               )}
@@ -328,25 +392,23 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <div className="p-4 rounded-2xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/60 dark:border-blue-800/60 flex items-center justify-between gap-3">
                 <div>
                   <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                    {ui('首次全量数据提取', 'Initial history snapshot sync')}
+                    {ui('一次性导入', 'One-time import')}
                   </h4>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {ui('安全读取只读快照，不会影响浏览器正在进行的访问。', 'Reads via temporary snapshots without interrupting open browsers.')}
+                    {syncedCount === null
+                      ? ui('导入成功后，归档可在浏览足迹中查找。', 'Imported history appears in History.')
+                      : <span role="status">{ui(`本次新增 ${syncedCount} 条访问`, `Added ${syncedCount} visits`)}</span>}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleStartInitialSync}
-                  disabled={isSyncing}
+                  disabled={isSyncing || isScanning || selectedProfiles.size === 0}
                   className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold transition flex items-center gap-2 shrink-0 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
                   <span>
-                    {isSyncing
-                      ? ui('正在提取归档...', 'Syncing archive...')
-                      : syncedCount !== null
-                      ? ui(`已导入 +${syncedCount} 条`, `Imported +${syncedCount}`)
-                      : ui('立即开始首次导入', 'Start initial sync')}
+                    {isSyncing ? ui('正在导入…', 'Importing…') : ui('导入所选配置', 'Import selected profiles')}
                   </span>
                 </button>
               </div>
@@ -355,6 +417,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 <button
                   type="button"
                   onClick={() => setCurrentStep('welcome')}
+                  disabled={isSyncing}
                   className="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
                 >
                   {ui('返回上一步', 'Back')}
@@ -362,6 +425,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 <button
                   type="button"
                   onClick={() => setCurrentStep('security')}
+                  disabled={isSyncing}
                   className="px-6 py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm shadow-md hover:shadow-lg transition flex items-center gap-2 cursor-pointer"
                 >
                   <span>{ui('下一步：安全应用锁', 'Next: App PIN lock')}</span>
@@ -532,7 +596,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                     <span>{ui('托盘常驻守护', 'Tray background watch')}</span>
                   </div>
                   <p className="text-xs text-slate-400">
-                    {ui('支持最小化至系统托盘并自动同步新增足迹。', 'Minimize to tray to keep local snapshots updated.')}
+                    {ui('最小化到托盘后，仅自动同步已授权的数据源。', 'Only sources approved for auto-sync update in the tray.')}
                   </p>
                 </div>
               </div>

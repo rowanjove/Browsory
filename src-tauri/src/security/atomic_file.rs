@@ -4,6 +4,14 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_checked(path, bytes, || Ok(()))
+}
+
+pub(crate) fn write_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    before_replace: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
@@ -21,6 +29,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        before_replace()?;
         // Rust's rename replaces an existing file on Windows as well. Never unlink
         // the destination first: a failed replacement must leave the old key intact.
         fs::rename(&temporary, path)?;
@@ -45,6 +54,11 @@ mod tests {
         let path = root.join("envelope.json");
         write_atomic(&path, b"old").unwrap();
         write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let canceled = write_atomic_checked(&path, b"canceled", || {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "revoked"))
+        });
+        assert_eq!(canceled.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(fs::read(&path).unwrap(), b"new");
         let directory = root.join("directory");
         fs::create_dir(&directory).unwrap();

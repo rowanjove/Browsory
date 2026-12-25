@@ -1,4 +1,3 @@
-use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -180,29 +179,97 @@ fn check_fts_status_with_mode(conn: &Connection, total_urls: i64, deep: bool) ->
     }
 }
 
-/// Sanitizes log content by scrubbing sensitive user data like URLs, emails, tokens, IP addresses.
+/// Maximum allowed total size for a diagnostics support bundle (5 MiB).
+pub const MAX_DIAGNOSTICS_BUNDLE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsPreviewFile {
+    pub name: String,
+    pub size_bytes: u64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsBundlePreview {
+    pub bundle_id: String,
+    pub includes_logs: bool,
+    pub estimated_bytes: u64,
+    pub max_bytes: u64,
+    pub files: Vec<DiagnosticsPreviewFile>,
+}
+
+fn bucket_count(count: i64) -> &'static str {
+    match count {
+        ..=0 => "0",
+        1..=100 => "1-100",
+        101..=1_000 => "101-1k",
+        1_001..=10_000 => "1k-10k",
+        10_001..=100_000 => "10k-100k",
+        100_001..=1_000_000 => "100k-1m",
+        _ => "1m+",
+    }
+}
+
+/// Sanitizes log content by scrubbing sensitive user data:
+/// - HTTP/HTTPS and non-HTTP URIs (`file://`, `chrome://`, `edge://`, `about:`, `moz-extension://`, etc.)
+/// - Windows and POSIX local filesystem paths (including usernames/profiles)
+/// - Email addresses
+/// - Short numeric PINs/passcodes (4+ digits) and API keys/tokens/secrets/passwords
 pub fn sanitize_log_text(raw: &str) -> String {
-    static URL_REGEX: OnceLock<regex::Regex> = OnceLock::new();
+    static URI_REGEX: OnceLock<regex::Regex> = OnceLock::new();
+    static ABOUT_REGEX: OnceLock<regex::Regex> = OnceLock::new();
+    static WIN_PATH_REGEX: OnceLock<regex::Regex> = OnceLock::new();
+    static UNC_PATH_REGEX: OnceLock<regex::Regex> = OnceLock::new();
+    static UNIX_PATH_REGEX: OnceLock<regex::Regex> = OnceLock::new();
     static EMAIL_REGEX: OnceLock<regex::Regex> = OnceLock::new();
+    static PIN_REGEX: OnceLock<regex::Regex> = OnceLock::new();
     static TOKEN_REGEX: OnceLock<regex::Regex> = OnceLock::new();
 
-    let url_regex = URL_REGEX.get_or_init(|| regex::Regex::new(r"https?://[^\s\)\],]+").unwrap());
+    let uri_regex = URI_REGEX.get_or_init(|| {
+        regex::Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.\-]{1,20}://[^\s\)\],;"'<>]+"#).unwrap()
+    });
+    let about_regex =
+        ABOUT_REGEX.get_or_init(|| regex::Regex::new(r#"\babout:[a-zA-Z0-9_\-./:?=&%]+"#).unwrap());
+    let win_path_regex = WIN_PATH_REGEX.get_or_init(|| {
+        regex::Regex::new(
+            r#"[A-Za-z]:\\[^\r\n"'<>|,\)\]]*\\[^\s"'<>|,\)\]]+|[A-Za-z]:\\[^\s"'<>|,\)\]]+"#,
+        )
+        .unwrap()
+    });
+    let unc_path_regex = UNC_PATH_REGEX.get_or_init(|| {
+        regex::Regex::new(r#"\\\\[^\r\n"'<>|,\)\]]*\\[^\s"'<>|,\)\]]+|\\\\[^\s"'<>|,\)\]]+"#)
+            .unwrap()
+    });
+    let unix_path_regex = UNIX_PATH_REGEX.get_or_init(|| {
+        regex::Regex::new(
+            r#"/(?:Users|home|var|tmp|mnt|etc|Library|AppData)/[^\r\n"'<>|,\)\]]*/[^\s"'<>|,\)\]]+|/(?:Users|home|var|tmp|mnt|etc|Library|AppData)/[^\s"'<>|,\)\]]+"#,
+        )
+        .unwrap()
+    });
     let email_regex =
         EMAIL_REGEX.get_or_init(|| regex::Regex::new(r"[\w\.-]+@[\w\.-]+\.\w+").unwrap());
+    let pin_regex = PIN_REGEX.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\b(pin|passcode)\s*[:=]\s*["']?[0-9]{4,12}["']?"#).unwrap()
+    });
     let token_regex = TOKEN_REGEX.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(key|token|secret|password|bearer|pin)\s*[:=]\s*["']?([a-zA-Z0-9_\-\.]{8,})["']?"#,
+            r#"(?i)\b(api[_-]?key|key|token|secret|password|bearer|recovery[_-]?key)\s*[:=]\s*["']?([a-zA-Z0-9_\-\.]{4,})["']?"#,
         )
         .unwrap()
     });
 
-    let step1 = url_regex.replace_all(raw, "[URL_REDACTED]");
-    let step2 = email_regex.replace_all(&step1, "[EMAIL_REDACTED]");
-    let step3 = token_regex.replace_all(&step2, "$1=[REDACTED]");
-    step3.to_string()
+    let step1 = uri_regex.replace_all(raw, "[URL_REDACTED]");
+    let step2 = about_regex.replace_all(&step1, "[URL_REDACTED]");
+    let step3 = win_path_regex.replace_all(&step2, "[PATH_REDACTED]");
+    let step4 = unc_path_regex.replace_all(&step3, "[PATH_REDACTED]");
+    let step5 = unix_path_regex.replace_all(&step4, "[PATH_REDACTED]");
+    let step6 = email_regex.replace_all(&step5, "[EMAIL_REDACTED]");
+    let step7 = pin_regex.replace_all(&step6, "$1=[REDACTED]");
+    let step8 = token_regex.replace_all(&step7, "$1=[REDACTED]");
+    step8.to_string()
 }
 
-const MAX_DIAG_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DIAG_LOG_TAIL_BYTES: u64 = 1024 * 1024;
 
 fn read_bounded_log_tail(path: &Path) -> Option<String> {
     let meta = crate::security::fs_boundary::plain_metadata(path).ok()??;
@@ -230,7 +297,132 @@ fn read_bounded_log_tail(path: &Path) -> Option<String> {
     Some(text)
 }
 
-/// Exports a sanitized diagnostic ZIP bundle into target_path.
+/// Builds a strictly whitelisted, pre-export preview of the diagnostics bundle.
+/// Raw logs are excluded by default (`include_logs = false`).
+/// Profile names, local paths, URLs, emails, PINs, and credentials are never emitted.
+pub fn build_diagnostics_bundle_preview(
+    info: &DiagnosticsInfo,
+    logs_dir: &Path,
+    include_logs: bool,
+) -> AppResult<DiagnosticsBundlePreview> {
+    let bundle_id = uuid::Uuid::new_v4().to_string();
+    let mut files = Vec::new();
+
+    // 1. system.json (strict whitelist)
+    let system_json = serde_json::to_string_pretty(&serde_json::json!({
+        "bundle_id": bundle_id,
+        "app_version": info.app_version,
+        "os_name": info.os_name,
+        "os_version": info.os_version,
+        "arch": info.arch,
+        "total_memory_mb": info.total_memory_mb,
+        "includes_logs": include_logs,
+        "generated_at": jiff::Timestamp::now().to_string()
+    }))?;
+    files.push(DiagnosticsPreviewFile {
+        name: "system.json".to_string(),
+        size_bytes: system_json.len() as u64,
+        content: system_json,
+    });
+
+    // 2. database.json (technical metrics & bucketed counts; never exports db_path)
+    let database_json = serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": info.db_schema_version,
+        "sqlite_version": info.sqlite_version,
+        "sqlcipher_version": info.sqlcipher_version,
+        "size_bytes": info.db_size_bytes,
+        "visit_count_bucket": bucket_count(info.total_visits),
+        "url_count_bucket": bucket_count(info.total_urls),
+        "source_count": info.total_sources,
+        "integrity_status": sanitize_log_text(&info.integrity_status),
+        "fts_status": sanitize_log_text(&info.fts_status)
+    }))?;
+    files.push(DiagnosticsPreviewFile {
+        name: "database.json".to_string(),
+        size_bytes: database_json.len() as u64,
+        content: database_json,
+    });
+
+    // 3. sources.json (strictly anonymized; profile names and paths are never exported)
+    let anonymized_sources: Vec<serde_json::Value> = info
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(idx, src)| {
+            serde_json::json!({
+                "source_index": idx + 1,
+                "browser": src.browser,
+                "source_type": src.source_type,
+                "enabled": src.enabled,
+                "has_synced": src.last_sync_at.is_some(),
+                "profile_redacted": true
+            })
+        })
+        .collect();
+    let sources_json = serde_json::to_string_pretty(&anonymized_sources)?;
+    files.push(DiagnosticsPreviewFile {
+        name: "sources.json".to_string(),
+        size_bytes: sources_json.len() as u64,
+        content: sources_json,
+    });
+
+    // 4. Optional sanitized.log (excluded by default)
+    if include_logs {
+        let mut combined_logs = String::new();
+        if crate::security::fs_boundary::plain_metadata(logs_dir)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| meta.is_dir())
+        {
+            if let Ok(entries) = fs::read_dir(logs_dir) {
+                let mut paths: Vec<std::path::PathBuf> =
+                    entries.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for path in paths {
+                    if let Some(content) = read_bounded_log_tail(&path) {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let start = lines.len().saturating_sub(250);
+                        for l in &lines[start..] {
+                            combined_logs.push_str(l);
+                            combined_logs.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+        let mut sanitized_logs = sanitize_log_text(&combined_logs);
+        let max_log_slice = (MAX_DIAGNOSTICS_BUNDLE_BYTES / 2) as usize;
+        if sanitized_logs.len() > max_log_slice {
+            let mut cut = sanitized_logs.len() - max_log_slice;
+            while cut < sanitized_logs.len() && !sanitized_logs.is_char_boundary(cut) {
+                cut += 1;
+            }
+            sanitized_logs = sanitized_logs[cut..].to_string();
+        }
+        files.push(DiagnosticsPreviewFile {
+            name: "sanitized.log".to_string(),
+            size_bytes: sanitized_logs.len() as u64,
+            content: sanitized_logs,
+        });
+    }
+
+    let estimated_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+    if estimated_bytes > MAX_DIAGNOSTICS_BUNDLE_BYTES {
+        return Err(AppError::Security(
+            "诊断支持包体积超过 5 MiB 上限，已拒绝生成".into(),
+        ));
+    }
+
+    Ok(DiagnosticsBundlePreview {
+        bundle_id,
+        includes_logs: include_logs,
+        estimated_bytes,
+        max_bytes: MAX_DIAGNOSTICS_BUNDLE_BYTES,
+        files,
+    })
+}
+
+/// Exports a sanitized diagnostic ZIP bundle into target_path (logs excluded by default).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn export_diagnostics_bundle(
     conn: &Connection,
@@ -239,15 +431,26 @@ pub fn export_diagnostics_bundle(
     target_zip_path: &Path,
 ) -> AppResult<String> {
     let info = collect_diagnostics_info(conn, db_path)?;
-    export_diagnostics_bundle_with_info(&info, logs_dir, target_zip_path)
+    export_diagnostics_bundle_with_options(&info, logs_dir, target_zip_path, false)
 }
 
-/// Exports a sanitized diagnostic ZIP bundle using pre-collected diagnostics info.
+/// Exports a sanitized diagnostic ZIP bundle using pre-collected diagnostics info (logs excluded by default).
 pub fn export_diagnostics_bundle_with_info(
     info: &DiagnosticsInfo,
     logs_dir: &Path,
     target_zip_path: &Path,
 ) -> AppResult<String> {
+    export_diagnostics_bundle_with_options(info, logs_dir, target_zip_path, false)
+}
+
+/// Exports a sanitized diagnostic ZIP bundle with explicit log-inclusion opt-in and 5 MiB size limit.
+pub fn export_diagnostics_bundle_with_options(
+    info: &DiagnosticsInfo,
+    logs_dir: &Path,
+    target_zip_path: &Path,
+    include_logs: bool,
+) -> AppResult<String> {
+    let preview = build_diagnostics_bundle_preview(info, logs_dir, include_logs)?;
     let parent = target_zip_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -272,73 +475,24 @@ pub fn export_diagnostics_bundle_with_info(
             .compression_method(zip::CompressionMethod::Deflated)
             .unix_permissions(0o644);
 
-        // 1. system.json
-        let system_json = serde_json::to_string_pretty(&serde_json::json!({
-            "app_version": info.app_version,
-            "os_name": info.os_name,
-            "os_version": info.os_version,
-            "arch": info.arch,
-            "total_memory_mb": info.total_memory_mb,
-            "generated_at": Utc::now().to_rfc3339()
-        }))?;
-        zip.start_file("system.json", options)
-            .map_err(|e| AppError::System(format!("Zip error: {}", e)))?;
-        zip.write_all(system_json.as_bytes())?;
-
-        // 2. database.json (strictly technical stats, no URL or title contents)
-        let database_json = serde_json::to_string_pretty(&serde_json::json!({
-            "schema_version": info.db_schema_version,
-            "sqlite_version": info.sqlite_version,
-            "sqlcipher_version": info.sqlcipher_version,
-            "size_bytes": info.db_size_bytes,
-            "total_visits": info.total_visits,
-            "total_urls": info.total_urls,
-            "total_sources": info.total_sources,
-            "integrity_status": info.integrity_status,
-            "fts_status": info.fts_status
-        }))?;
-        zip.start_file("database.json", options)
-            .map_err(|e| AppError::System(format!("Zip error: {}", e)))?;
-        zip.write_all(database_json.as_bytes())?;
-
-        // 3. sources.json
-        let sources_json = serde_json::to_string_pretty(&info.sources)?;
-        zip.start_file("sources.json", options)
-            .map_err(|e| AppError::System(format!("Zip error: {}", e)))?;
-        zip.write_all(sources_json.as_bytes())?;
-
-        // 4. sanitized.log
-        let mut combined_logs = String::new();
-        if crate::security::fs_boundary::plain_metadata(logs_dir)
-            .ok()
-            .flatten()
-            .is_some_and(|meta| meta.is_dir())
-        {
-            if let Ok(entries) = fs::read_dir(logs_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(content) = read_bounded_log_tail(&path) {
-                        // Take the last 500 lines if too large
-                        let lines: Vec<&str> = content.lines().collect();
-                        let start = lines.len().saturating_sub(500);
-                        for l in &lines[start..] {
-                            combined_logs.push_str(l);
-                            combined_logs.push('\n');
-                        }
-                    }
-                }
-            }
+        for entry in &preview.files {
+            zip.start_file(&entry.name, options)
+                .map_err(|e| AppError::System(format!("Zip error: {}", e)))?;
+            zip.write_all(entry.content.as_bytes())?;
         }
-        let sanitized_logs = sanitize_log_text(&combined_logs);
-        zip.start_file("sanitized.log", options)
-            .map_err(|e| AppError::System(format!("Zip error: {}", e)))?;
-        zip.write_all(sanitized_logs.as_bytes())?;
 
         let finished_file = zip
             .finish()
             .map_err(|e| AppError::System(format!("Failed to finalize zip bundle: {}", e)))?;
         finished_file.sync_all()?;
+        let final_len = finished_file.metadata()?.len();
         drop(finished_file);
+
+        if final_len > MAX_DIAGNOSTICS_BUNDLE_BYTES {
+            return Err(AppError::Security(
+                "诊断支持包压缩后仍超过 5 MiB 上限，已中止导出".into(),
+            ));
+        }
 
         fs::rename(&partial_path, target_zip_path)?;
         Ok(())

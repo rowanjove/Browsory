@@ -4,7 +4,7 @@
 
 # Browsory
 
-**Archive, search, and revisit browser history on your Windows PC.**
+**Archive, search, and organize browser history locally on Windows.**
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/github/v/release/rowanjove/Browsory)](https://github.com/rowanjove/Browsory/releases)
@@ -16,37 +16,51 @@
 
 ---
 
-Browsory is a Windows desktop app that brings browser visits into one local archive for search, filtering, and analytics. Browsing history is not sent to a Browsory developer server by default.
+Browsory is a Windows desktop app that gathers browsing history from multiple browsers into one encrypted local archive for fast retrieval, research organization, and analytics. There is no user account system, and browsing history is never sent to a developer server by default.
 
 ## Features
 
-- **Collect browser history** from Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox, and Zen profiles using temporary copies of browser databases.
-- **Sync manually or on a schedule** with Windows Task Scheduler for incremental updates from enabled sources.
-- **Search and explore** titles and URLs with SQLite FTS5, filter by browser, domain, time, or favorites, and review visit trends and domain statistics.
-- **Protect the local archive** with a SQLCipher database vault and a separate passphrase or recovery key. Save the recovery key during setup or migration.
-- **Save web pages** with their content and attachments for offline reading.
-- **Import and export data** from Google Takeout JSON or external SQLite history databases. Export CSV, JSON, or Excel files.
-- **Optionally use AI and configure WebDAV** with a local or OpenAI-compatible AI service. WebDAV settings and connection testing are available; two-way sync is not yet supported. When using remote AI, the selected service receives the history content needed for the request.
+- **Recall Home**: Search titles, URLs, or keywords right from launch, jump to Today, Last 7 Days, or Favorites, and review recent visits, sessions, topics, and On This Day entries. Toggle "Hide activity" before screen sharing while keeping today's visit and site totals visible.
+- **Multi-browser collection with per-source consent**: Read-only discovery for Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox, and Zen profiles. Set each source independently to `One-time import`, `In-app`, `Headless scheduled`, or `Paused`. Browsory reads temporary copies only and never modifies or force-closes your browsers.
+- **Manual, in-app, and scheduled sync**: Sync on demand, monitor changes while the app is open, or optionally register a Windows Task Scheduler job that runs only for sources approved for headless collection. Disabling scheduled sync removes the system task. Includes a Source Health view and segmented reconciliation.
+- **Multi-branch search & analytics**: Combines SQLite FTS5, trigram, short-CJK, and typo-tolerant matching across titles, URLs, and local archived text. Filter by browser, source, exact domain (`site:`), time range, or favorites, and inspect trends, hourly activity, and domain rankings.
+- **Research workspaces & versioned offline archives**: Save immutable offline page snapshots sanitized through a strict HTML parser whitelist (blocking scripts and remote fetches), with content-addressed blob deduplication, version diffs, workspace notes, pinned references, and bundle export (`hidden` and `private` URLs excluded by default). The `extension/` directory also includes Chrome/Edge MV3 clipper source code (manual unpacked installation only; a standalone Native Messaging host is not bundled with the desktop installer).
+- **Encrypted vault & verified recovery**: Encrypts the local database with SQLCipher using Windows DPAPI or an independent passphrase, paired with mandatory recovery key confirmation, verified pre-upgrade backups, and isolated trial restore. Restoring a backup replays forget tombstones and freezes previously granted external permissions until re-confirmed.
+- **Import, export & atomic forget**: Import Google Takeout JSON or external SQLite history databases (checked against deletion exclusions first), export CSV, JSON, or Excel, and preview all affected visits, archives, vectors, and citations before atomically forgetting a page to prevent re-import resurrection.
+- **Opt-in advanced features (off by default)**:
+  - **Local topic suggestions**: Explainable, revertible topic suggestions that preserve your manually added or removed tags.
+  - **Preview-confirmed AI Q&A & semantic search**: Connect a local or OpenAI-compatible endpoint. Every Q&A request requires inspecting the outbound payload preview and confirming a single-use local token; optional URL sharing sends origins only (no path or query), excludes private/hidden/intranet records, and verifies citation indexes. Semantic search isolates vectors by model fingerprint and falls back to lexical search when no match meets the threshold.
+  - **Local read-only MCP grants**: Manage short-lived, read-only local grants (`search` and `read_excerpt` only; fail-closed when locked; revoked when a workspace is deleted or merged; a standalone external MCP stdio host process is not yet bundled).
+  - **Encrypted HTTPS WebDAV backup**: Probe WebDAV capabilities and upload locally verified full encrypted vault bundles using an independent sync key separate from your WebDAV password, with isolated restore support. Multi-device two-way sync remains disabled in the UI.
 
 ## Screenshots
 
-![Browsory history](./docs/screenshots/history-en.png)
+All screenshots below use synthetic sample data.
 
-![Browsory analytics](./docs/screenshots/analytics-en.png)
+![Recall Home](./docs/screenshots/home-en.png)
 
-![Browsory sources](./docs/screenshots/sources-en.png)
+![History](./docs/screenshots/history-en.png)
 
-![Browsory settings](./docs/screenshots/settings-en.png)
+![Research Workspace](./docs/screenshots/workspace-en.png)
+
+![Analytics](./docs/screenshots/analytics-en.png)
+
+![Sources](./docs/screenshots/sources-en.png)
+
+![AI Assistant](./docs/screenshots/ai-en.png)
+
+![Settings](./docs/screenshots/settings-en.png)
 
 ## Download
 
-Download the Windows x64 installer or portable package from [GitHub Releases](https://github.com/rowanjove/Browsory/releases). The installer requires Microsoft Edge WebView2 Runtime.
+Download the Windows x64 installer or portable archive from [GitHub Releases](https://github.com/rowanjove/Browsory/releases). Microsoft Edge WebView2 Runtime is required.
 
-For portable mode, keep `portable.txt` beside the executable. App data is stored in a sibling `data` directory. Installed builds store data in the current Windows user's data directory.
+- **Installer**: Run `Browsory_<version>_x64-setup.exe`. App data is stored in the current Windows user's local data folder.
+- **Portable**: Keep `portable.txt` beside `Browsory.exe`. App data is stored in the sibling `data` folder.
 
 ## Build from source
 
-Requirements: Node.js 20.19 or later, pnpm 9 or later, Rust 1.89 or later, and the Windows C++ build tools.
+Requirements: Node.js 20.19+, pnpm 12.30.1+, Rust 1.90+, and the Windows C++ build tools.
 
 ```powershell
 git clone https://github.com/rowanjove/Browsory.git
@@ -55,7 +69,7 @@ pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-To build the Windows installer:
+Build the Windows installer and portable package:
 
 ```powershell
 pnpm build:windows
@@ -63,11 +77,11 @@ pnpm build:windows
 
 ## Privacy and security boundaries
 
-- The optional PIN locks the app interface; it does not encrypt the database. The database vault uses a separate passphrase or recovery key.
-- Migration from an older plaintext database keeps a plaintext backup until you explicitly retire it in Settings. Deleting a file does not guarantee physical erasure from an SSD.
-- CSV, JSON, and Excel exports are not encrypted by the vault. Store them carefully.
-- Browsory does not encrypt or delete the original browser history databases. See [Privacy and Security](./docs/PRIVACY.md) for details.
+- The optional **4-digit PIN** locks the app interface only; it does not replace database encryption. The vault is protected by Windows DPAPI or an independent passphrase and recovery key, and passphrase-only vaults are never implicitly enrolled into DPAPI auto-unseal.
+- Migrating an older plaintext database retains a plaintext backup until you explicitly retire it in Settings. Deleting files does not guarantee physical erasure from an SSD.
+- CSV, JSON, and Excel exports are not encrypted by the vault. Diagnostics bundles exclude raw logs by default and can be previewed before export.
+- Browsory never modifies, deletes, or force-closes your browser processes. See [Privacy and Security](./docs/PRIVACY.md) for details.
 
 ## License
 
-Browsory is licensed under Apache License 2.0. See [Third-Party Notices](./docs/THIRD_PARTY_NOTICES.md) and the repository's [NOTICE](./NOTICE) for third-party components and the bundled OpenSSL files.
+Browsory is licensed under Apache License 2.0 ([LICENSE](./LICENSE)). Third-party component and bundled native library notices are in [NOTICE](./NOTICE) and [Third-Party Notices](./docs/THIRD_PARTY_NOTICES.md).

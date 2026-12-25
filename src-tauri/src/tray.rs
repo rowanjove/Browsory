@@ -58,7 +58,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "quit" => {
-                app.exit(0);
+                crate::graceful_quit(app.clone());
             }
             _ => {}
         })

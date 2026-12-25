@@ -1,4 +1,3 @@
-use chrono::Utc;
 use std::ffi::OsString;
 use std::sync::Arc;
 use tracing::{error, info, warn};
@@ -69,7 +68,7 @@ fn record_headless_state(
 ) {
     let state = HeadlessStateFile {
         version: 1,
-        last_headless_attempt_at: Utc::now().timestamp_millis(),
+        last_headless_attempt_at: jiff::Timestamp::now().as_millisecond(),
         last_headless_outcome: outcome.to_string(),
         last_exit_code: exit_code,
         message,
@@ -148,15 +147,18 @@ pub fn run_headless_cli(opts: HeadlessCliOptions) -> i32 {
         }
     };
 
-    match execute_auto_sync_headless(
-        session.connection_mut(),
-        &app_dir,
-        &temp_dir,
-        &exe_path,
-        is_portable,
-        opts.trigger,
-        opts.force,
-    ) {
+    let outcome = session.connection_mut().and_then(|conn| {
+        execute_auto_sync_headless(
+            conn,
+            &app_dir,
+            &temp_dir,
+            &exe_path,
+            is_portable,
+            opts.trigger,
+            opts.force,
+        )
+    });
+    match outcome {
         Ok(HeadlessRunOutcome::Completed {
             run,
             all_transient_failed,

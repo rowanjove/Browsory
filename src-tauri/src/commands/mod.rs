@@ -9,6 +9,8 @@ pub mod browser;
 mod complete_lock_matrix;
 pub mod diagnostics;
 pub(crate) mod export_destination;
+pub mod g5;
+pub mod g6;
 pub mod history;
 #[cfg(test)]
 mod lock_tests;
@@ -16,3 +18,4 @@ pub mod security;
 pub mod settings;
 pub mod storage;
 pub mod sync;
+pub mod workspace;

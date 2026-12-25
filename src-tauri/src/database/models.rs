@@ -1,5 +1,45 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceCollectionMode {
+    OneTime,
+    InApp,
+    Headless,
+    #[default]
+    Paused,
+}
+
+impl SourceCollectionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OneTime => "one_time",
+            Self::InApp => "in_app",
+            Self::Headless => "headless",
+            Self::Paused => "paused",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "one_time" => Self::OneTime,
+            "in_app" => Self::InApp,
+            "headless" => Self::Headless,
+            _ => Self::Paused,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionPurpose {
+    /// Explicit single-source sync command (`sync_source`)
+    SingleSource,
+    /// In-app recurring/batch/watcher/startup/tray collection
+    InAppAuto,
+    /// Headless scheduled CLI collection (`--auto-sync`)
+    HeadlessScheduled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Source {
     pub id: i64,
@@ -12,6 +52,51 @@ pub struct Source {
     pub last_visit_time: i64,
     pub last_sync_at: Option<i64>,
     pub enabled: bool,
+    #[serde(default)]
+    pub collection_mode: SourceCollectionMode,
+    #[serde(default)]
+    pub consent_rev: i64,
+    #[serde(default)]
+    pub needs_reconsent: bool,
+}
+
+impl Source {
+    /// Unified Rust authorization check for a specific collection purpose.
+    pub fn allows(&self, purpose: CollectionPurpose) -> bool {
+        if !self.enabled || self.needs_reconsent {
+            return false;
+        }
+        match (self.collection_mode, purpose) {
+            (SourceCollectionMode::Paused, _) => false,
+            (SourceCollectionMode::OneTime, _) => false,
+            (SourceCollectionMode::InApp, CollectionPurpose::SingleSource)
+            | (SourceCollectionMode::InApp, CollectionPurpose::InAppAuto) => true,
+            (SourceCollectionMode::InApp, CollectionPurpose::HeadlessScheduled) => false,
+            (SourceCollectionMode::Headless, _) => true,
+        }
+    }
+
+    pub fn require_purpose(&self, purpose: CollectionPurpose) -> crate::error::AppResult<()> {
+        if self.allows(purpose) {
+            return Ok(());
+        }
+        let reason = if self.needs_reconsent {
+            "旧版来源尚未重新确认采集授权，已暂停自动采集"
+        } else if !self.enabled || self.collection_mode == SourceCollectionMode::Paused {
+            "该来源已暂停，未同步浏览历史"
+        } else {
+            match (self.collection_mode, purpose) {
+                (SourceCollectionMode::OneTime, _) => {
+                    "该来源仅授权一次性导入，未授权自动或持续同步"
+                }
+                (SourceCollectionMode::InApp, CollectionPurpose::HeadlessScheduled) => {
+                    "该来源仅授权应用内采集，未授权无头计划采集"
+                }
+                _ => "该来源当前未获此采集用途授权",
+            }
+        };
+        Err(crate::error::AppError::ConsentRevoked(reason.into()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,9 +147,17 @@ pub struct VisitDetail {
     pub nearby_visits: Vec<VisitListItem>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryFilterSource {
+    pub browser: String,
+    pub profile: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HistoryFilter {
     pub search: Option<String>,
+    #[serde(default)]
+    pub source_ids: Option<Vec<i64>>,
     pub browsers: Option<Vec<String>>,
     pub profiles: Option<Vec<String>>,
     pub start_time: Option<i64>,
@@ -118,9 +211,84 @@ pub struct SyncResult {
     pub failed_count: u32,
     pub duration_ms: u64,
     #[serde(default)]
+    pub excluded_count: u32,
+    #[serde(default)]
+    pub quarantined_count: u32,
+    #[serde(default)]
     pub status: SourceSyncStatus,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceState {
+    pub source_id: i64,
+    pub source_uuid: String,
+    pub epoch: i64,
+    pub high_id: i64,
+    pub high_time: i64,
+    pub checked_at: Option<i64>,
+    pub reconciled_at: Option<i64>,
+    pub reconcile_cursor_id: i64,
+    pub last_status: String,
+    pub last_error: Option<String>,
+    pub last_read_count: u32,
+    pub last_inserted_count: u32,
+    pub last_duplicate_count: u32,
+    pub last_excluded_count: u32,
+    pub last_invalid_count: u32,
+    pub last_quarantined_count: u32,
+    pub consent_rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceReconcileResult {
+    pub source_id: i64,
+    pub source_uuid: String,
+    pub segment_start_id: i64,
+    pub segment_end_id: i64,
+    pub max_source_id: i64,
+    pub completed_cycle: bool,
+    pub read_count: u32,
+    pub inserted_count: u32,
+    pub duplicate_count: u32,
+    pub excluded_count: u32,
+    pub failed_count: u32,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceHealthItem {
+    pub source_id: i64,
+    pub source_uuid: String,
+    pub browser: String,
+    pub profile: String,
+    pub source_type: String,
+    pub history_path: String,
+    pub enabled: bool,
+    pub collection_mode: SourceCollectionMode,
+    pub consent_rev: i64,
+    pub needs_reconsent: bool,
+    pub epoch: i64,
+    pub high_id: i64,
+    pub high_time: i64,
+    pub total_visits: u64,
+    pub earliest_visit_time: Option<i64>,
+    pub latest_visit_time: Option<i64>,
+    pub checked_at: Option<i64>,
+    pub last_sync_at: Option<i64>,
+    pub reconciled_at: Option<i64>,
+    pub reconcile_cursor_id: i64,
+    pub health_status: String,
+    pub last_error: Option<String>,
+    pub last_read_count: u32,
+    pub last_inserted_count: u32,
+    pub last_duplicate_count: u32,
+    pub last_excluded_count: u32,
+    pub last_invalid_count: u32,
+    pub quarantined_count: u64,
+    pub total_exclusions: u64,
+    pub lag_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +383,14 @@ pub struct AnalyticsSummary {
     #[serde(default)]
     pub forgotten_gems: Vec<ForgottenGemItem>,
     pub period_comparison: PeriodComparison,
+    #[serde(default)]
+    pub policy_revision: i64,
+    #[serde(default)]
+    pub from_cache: bool,
+    #[serde(default)]
+    pub sampled: bool,
+    #[serde(default)]
+    pub coverage_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,10 +640,62 @@ pub struct TakeoutImportSummary {
     pub visits_inserted: u64,
     pub duplicates_skipped: u64,
     #[serde(default)]
+    pub excluded_skipped: u64,
+    #[serde(default)]
     pub invalid_records_skipped: u64,
     #[serde(default)]
     pub unknown_time_records: u64,
     pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgetPreview {
+    pub preview_token: String,
+    pub url_id: i64,
+    pub url: String,
+    pub include_variants: bool,
+    pub url_count: u64,
+    pub visit_count: u64,
+    pub tag_link_count: u64,
+    pub favorite_count: u64,
+    pub archive_count: u64,
+    pub embedding_count: u64,
+    pub topic_link_count: u64,
+    pub link_health_count: u64,
+    #[serde(default)]
+    pub document_version_count: u64,
+    #[serde(default)]
+    pub asset_blob_count: u64,
+    #[serde(default)]
+    pub topic_suggestion_count: u64,
+    #[serde(default)]
+    pub embedding_v2_count: u64,
+    #[serde(default)]
+    pub workspace_item_count: u64,
+    #[serde(default)]
+    pub qa_reference_count: u64,
+    #[serde(default = "default_true_bool")]
+    pub delete_retained_references: bool,
+    pub expires_at: i64,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgetCommitResult {
+    pub urls_deleted: u64,
+    pub visits_deleted: u64,
+    pub exclusions_recorded: u64,
+    pub archives_deleted: u64,
+    pub embeddings_deleted: u64,
+    #[serde(default)]
+    pub document_versions_deleted: u64,
+    #[serde(default)]
+    pub workspace_items_affected: u64,
+    #[serde(default)]
+    pub qa_sessions_deleted: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,6 +739,7 @@ impl SyncTriggerType {
 pub enum SchedulerHealthStatus {
     Registered,
     Disabled,
+    CleanupPending,
     Missing,
     OutdatedPath,
     Unsupported,

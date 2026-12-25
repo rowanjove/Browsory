@@ -1,31 +1,37 @@
 [package]
 name = "browsory"
-version = "0.2.0"
+version = "0.3.0"
 description = "Browsory - 浏览足迹 (Local Browser History Archive Tool)"
 authors = ["Browsory contributors"]
 license = "Apache-2.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.90"
 
 [lib]
 name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "~2.7.6", features = [] }
 
 [dev-dependencies]
-tauri = { version = "2", features = ["test"] }
+tauri = { version = "~2.12.7", features = ["test"] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-opener = "2"
+tauri = { version = "~2.12.7", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-rusqlite = { version = "0.42", default-features = false, features = ["cache", "fallible_uint", "bundled-sqlcipher", "modern-full", "backup"] }
+# rusqlite 0.42 modern-full also enables the obsolete chrono adapter.
+rusqlite = { version = "0.42", default-features = false, features = [
+    "cache", "fallible_uint", "bundled-sqlcipher", "array", "backup", "blob",
+    "modern_sqlite", "collation", "column_metadata", "column_decltype", "csvtab",
+    "extra_check", "functions", "hooks", "i128_blob", "jiff", "limits", "load_extension",
+    "serde_json", "serialize", "series", "time", "trace", "unlock_notify", "url",
+    "uuid", "vtab", "wal", "window",
+] }
 zeroize = { version = "1.8", features = ["derive"] }
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "0.2.37"
 sha2 = "0.10"
 sysinfo = "0.33"
 directories = "6.0"
@@ -54,4 +60,7 @@ flate2 = "1.0"
 fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Globalization", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Globalization", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(windows))'.dependencies]
+open = "5.4.4"

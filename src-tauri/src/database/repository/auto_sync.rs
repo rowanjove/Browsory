@@ -17,6 +17,11 @@ pub const KEY_AUTO_SYNC_LAST_SUCCESS_AT: &str = "auto_sync_last_success_at";
 pub const KEY_AUTO_SYNC_NEXT_RUN_AT: &str = "auto_sync_next_run_at";
 pub const KEY_AUTO_SYNC_LAST_EXE_PATH: &str = "auto_sync_last_exe_path";
 pub const KEY_AUTO_SYNC_INSTANCE_ID: &str = "auto_sync_instance_id";
+pub const KEY_AUTO_SYNC_CLEANUP_PENDING: &str = "auto_sync_cleanup_pending";
+
+pub fn auto_sync_cleanup_pending(conn: &Connection) -> AppResult<bool> {
+    Ok(get_setting(conn, KEY_AUTO_SYNC_CLEANUP_PENDING)?.is_some_and(|value| value == "1"))
+}
 
 pub fn validate_interval_days(days: u32) -> AppResult<u32> {
     if !(MIN_AUTO_SYNC_INTERVAL_DAYS..=MAX_AUTO_SYNC_INTERVAL_DAYS).contains(&days) {
@@ -113,7 +118,14 @@ pub fn get_or_create_auto_sync_instance_id(conn: &Connection) -> AppResult<Strin
 
 pub fn count_bound_enabled_sources(conn: &Connection) -> AppResult<u32> {
     let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sources WHERE enabled = 1 AND source_type != 'takeout'",
+        r#"
+        SELECT COUNT(*)
+        FROM sources s
+        INNER JOIN source_consents sc ON sc.source_id = s.id
+        WHERE s.enabled = 1
+          AND sc.needs_reconsent = 0
+          AND sc.collection_mode = 'headless'
+        "#,
         [],
         |r| r.get(0),
     )?;

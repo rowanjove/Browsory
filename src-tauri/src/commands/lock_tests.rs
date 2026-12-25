@@ -263,3 +263,36 @@ fn locked_sensitive_ipc_matrix_rejects_queries_exports_imports_and_credentials()
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn legacy_question_requires_preview_even_in_an_unlocked_vault() {
+    use super::history;
+    let dir = std::env::temp_dir().join(format!("browsory_qa_ipc_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let vault = Arc::new(VaultManager::unlocked_fixture(dir.clone()));
+    let state = DbState {
+        _directory_lock: None,
+        vault: vault.clone(),
+        app_dir: dir.clone(),
+        temp_dir: dir.join("temp"),
+        logs_dir: dir.join("logs"),
+    };
+    let app = mock_builder()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![history::ask_web_memory])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = tauri::WebviewWindowBuilder::new(&app, "legacy-qa", Default::default())
+        .build()
+        .unwrap();
+    let result = get_ipc_response(
+        &window,
+        request("ask_web_memory", serde_json::json!({"question":"fixture"})),
+    );
+    vault.lock().unwrap();
+    drop(window);
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+    let error = result.expect_err("unpreviewed Q&A must be unavailable");
+    assert_eq!(error, serde_json::json!("AI_PREVIEW_REQUIRED"));
+}
