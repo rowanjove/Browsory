@@ -41,9 +41,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
-        with:
-          toolchain: 1.90.0
+      - uses: dtolnay/rust-toolchain@1.90.0
       - name: Bind the verified Windows OpenSSL build inputs
         shell: pwsh
         run: ./scripts/windows-openssl-build-inputs.ps1 -GitHubEnvironmentFile $env:GITHUB_ENV
