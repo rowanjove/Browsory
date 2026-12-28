@@ -131,6 +131,9 @@ fn every_sensitive_registered_command_is_rejected_while_locked() {
             crate::commands::sync::sync_all,
             crate::commands::sync::get_source_health_report,
             crate::commands::sync::reconcile_source,
+            crate::commands::time_machine::list_snapshot_catalog,
+            crate::commands::time_machine::preview_snapshot_page,
+            crate::commands::time_machine::read_snapshot_image,
             crate::commands::workspace::save_document_version,
             crate::commands::workspace::list_document_versions,
             crate::commands::workspace::get_document_version,
@@ -462,6 +465,15 @@ fn every_sensitive_registered_command_is_rejected_while_locked() {
             "reconcile_source",
             serde_json::json!({"sourceId":1,"segmentSize":null}),
         ),
+        (
+            "list_snapshot_catalog",
+            serde_json::json!({"query":"","offset":0}),
+        ),
+        (
+            "preview_snapshot_page",
+            serde_json::json!({"urlId":1,"url":"https://example.com/"}),
+        ),
+        ("read_snapshot_image", serde_json::json!({"versionId":1})),
         (
             "save_document_version",
             serde_json::json!({"payload":{"url_id":null,"canonical_url":"https://example.com","title":"synthetic","domain":"example.com","markdown":"synthetic","raw_html":null,"capture_method":"manual","extractor_version":null,"assets":[]}}),

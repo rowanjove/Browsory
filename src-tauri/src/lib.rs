@@ -79,6 +79,7 @@ use commands::sync::{
     execute_webdav_sync, get_recent_import_jobs, get_source_health_report, reconcile_source,
     sync_all, sync_source, test_webdav_sync,
 };
+use commands::time_machine::{list_snapshot_catalog, preview_snapshot_page, read_snapshot_image};
 use commands::workspace::{
     add_workspace_item, create_workspace, delete_document_version, delete_workspace,
     diff_document_versions, export_workspace_bundle, get_document_version, list_document_versions,
@@ -254,6 +255,9 @@ pub fn run() {
             sync_all,
             get_source_health_report,
             reconcile_source,
+            list_snapshot_catalog,
+            preview_snapshot_page,
+            read_snapshot_image,
             save_document_version,
             list_document_versions,
             get_document_version,

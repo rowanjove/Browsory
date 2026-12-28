@@ -194,12 +194,10 @@ pub async fn probe_url_status_for_operation(
     result
 }
 
-pub async fn probe_url_status(url: &str) -> (Option<u16>, bool, Option<String>) {
-    let parsed = match is_safe_public_url(url) {
-        Ok(p) => p,
-        Err(err_msg) => return (None, false, Some(err_msg)),
-    };
-
+pub(crate) async fn pinned_client(
+    parsed: &Url,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
     let port = parsed.port_or_known_default().unwrap_or(80);
     let resolved = match parsed.host() {
         Some(url::Host::Ipv4(ip)) => Ok(vec![std::net::SocketAddr::new(ip.into(), port)]),
@@ -217,30 +215,33 @@ pub async fn probe_url_status(url: &str) -> (Option<u16>, bool, Option<String>) 
         }
         None => Err("URL 缺少有效主机名".into()),
     };
-    let resolved_addrs = match resolved {
-        Ok(addrs) => addrs,
-        Err(error) => return (None, false, Some(error)),
-    };
+    let resolved_addrs = resolved?;
     let host = match parsed.host_str() {
         Some(host) => host,
-        None => return (None, false, Some("URL 缺少有效主机名".to_string())),
+        None => return Err("URL 缺少有效主机名".into()),
     };
 
-    let client_res = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
+    reqwest::Client::builder()
+        .timeout(timeout)
         // Pin the pre-validated addresses and avoid proxy/DNS re-resolution.
         .no_proxy()
         .resolve_to_addrs(host, &resolved_addrs)
-        // Following redirects would require pinning every target's transport
-        // address. Treat redirects as non-followable to remain fail-closed.
+        // Each redirect would require its own authorization and DNS pin.
         .redirect(reqwest::redirect::Policy::none())
-        .build();
+        .build()
+        .map_err(|e| e.to_string())
+}
 
-    let client = match client_res {
-        Ok(c) => c,
-        Err(e) => return (None, false, Some(e.to_string())),
+pub async fn probe_url_status(url: &str) -> (Option<u16>, bool, Option<String>) {
+    let parsed = match is_safe_public_url(url) {
+        Ok(p) => p,
+        Err(err_msg) => return (None, false, Some(err_msg)),
     };
 
+    let client = match pinned_client(&parsed, Duration::from_secs(6)).await {
+        Ok(client) => client,
+        Err(error) => return (None, false, Some(error)),
+    };
     let response = match client.head(url).send().await {
         Ok(response) if !matches!(response.status().as_u16(), 405 | 501) => Ok(response),
         _ => client.get(url).send().await,

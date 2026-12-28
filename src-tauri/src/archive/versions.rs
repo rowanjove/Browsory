@@ -801,9 +801,38 @@ pub fn list_document_versions(
     url_id: Option<i64>,
     doc_uuid: Option<&str>,
 ) -> AppResult<Vec<DocumentVersionSummary>> {
+    query_versions(conn, url_id, doc_uuid, None)
+}
+
+pub(crate) fn list_snapshot_pages(
+    conn: &Connection,
+    query: &str,
+    offset: u32,
+) -> AppResult<Vec<DocumentVersionSummary>> {
+    query_versions(conn, None, None, Some((query, offset)))
+}
+
+fn query_versions(
+    conn: &Connection,
+    url_id: Option<i64>,
+    doc_uuid: Option<&str>,
+    catalog: Option<(&str, u32)>,
+) -> AppResult<Vec<DocumentVersionSummary>> {
     let active_rules = crate::database::repository::get_active_privacy_rules(conn)?;
     let mut conditions = Vec::new();
     let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some((query, _)) = catalog {
+        conditions.push("d.current_version_id = dv.id".into());
+        let term = query.trim();
+        if !term.is_empty() {
+            conditions.push(
+                "(instr(lower(d.title), lower(?)) OR instr(lower(d.canonical_url), lower(?)))"
+                    .into(),
+            );
+            param_values.push(Box::new(term.to_owned()));
+            param_values.push(Box::new(term.to_owned()));
+        }
+    }
     if let Some(uid) = url_id {
         conditions.push("d.url_id = ?".to_string());
         param_values.push(Box::new(uid));
@@ -830,7 +859,10 @@ pub fn list_document_versions(
     } else {
         format!("WHERE {}", conditions.join(" AND "))
     };
-    let (order_sql, limit_sql) = if url_id.is_some() || doc_uuid.is_some() {
+    let (order_sql, limit_sql) = if let Some((_, offset)) = catalog {
+        param_values.push(Box::new(i64::from(offset)));
+        ("ORDER BY dv.captured_at DESC, dv.id DESC", "LIMIT 51 OFFSET ?")
+    } else if url_id.is_some() || doc_uuid.is_some() {
         ("ORDER BY dv.version_number DESC", "")
     } else {
         ("ORDER BY dv.captured_at DESC", "LIMIT 100")
@@ -975,6 +1007,21 @@ pub fn get_document_version(
 
     if is_url_hidden(conn, &domain, &canonical_url)? {
         return Ok(None);
+    }
+
+    if let Some(uid) = url_id {
+        let linked: Option<(String, String)> = conn
+            .query_row(
+                "SELECT COALESCE(domain, ''), url FROM urls WHERE id = ?1",
+                [uid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((linked_domain, linked_url)) = linked {
+            if is_url_hidden(conn, &linked_domain, &linked_url)? {
+                return Ok(None);
+            }
+        }
     }
 
     let sanitized_html = match compressed_html {
@@ -1309,4 +1356,47 @@ pub fn delete_documents_for_urls_and_canonicals(
     }
 
     Ok(versions_deleted)
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_pages_by_document_and_filters_hidden_pages_before_paging() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::database::migrations::run_migrations(&mut conn).unwrap();
+        for n in 0..53 {
+            let url = format!("https://page{n}.example.com/story");
+            save_document_version(
+                &mut conn,
+                SaveDocumentVersionPayload {
+                    url_id: None,
+                    canonical_url: url,
+                    title: Some(format!("Memory {n}")),
+                    domain: None,
+                    markdown: Some("A preserved paragraph".into()),
+                    raw_html: None,
+                    capture_method: "clip".into(),
+                    extractor_version: None,
+                    assets: vec![],
+                },
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO privacy_rules(pattern, rule_type, enabled, created_at)
+             VALUES('page52.example.com', 'hidden', 1, 0)",
+            [],
+        )
+        .unwrap();
+        let first = list_snapshot_pages(&conn, "", 0).unwrap();
+        assert_eq!(first.len(), 51);
+        assert_eq!(first[0].title, "Memory 51");
+        let next = list_snapshot_pages(&conn, "", 50).unwrap();
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[0].id, first[50].id);
+        assert_eq!(list_snapshot_pages(&conn, "memory 51", 0).unwrap().len(), 1);
+        assert!(list_snapshot_pages(&conn, "page52", 0).unwrap().is_empty());
+    }
 }

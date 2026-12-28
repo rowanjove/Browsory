@@ -18,4 +18,5 @@ pub mod security;
 pub mod settings;
 pub mod storage;
 pub mod sync;
+pub mod time_machine;
 pub mod workspace;
