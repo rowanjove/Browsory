@@ -126,10 +126,7 @@ pub async fn list_snapshot_catalog(
 }
 
 #[tauri::command]
-pub async fn read_snapshot_image(
-    version_id: i64,
-    db: State<'_, DbState>,
-) -> AppResult<Response> {
+pub async fn read_snapshot_image(version_id: i64, db: State<'_, DbState>) -> AppResult<Response> {
     let operation = db.begin_operation()?;
     blocking::with_operation(&operation, move |op| {
         op.with_read_conn(|conn| {

@@ -64,7 +64,7 @@ const initialTheme: Theme =
 
 const previewTab = previewParams?.get('tab');
 const initialTab: NavTab =
-  previewTab === 'history' || previewTab === 'workspace' || previewTab === 'analytics' || previewTab === 'sources' || previewTab === 'ai' || previewTab === 'privacy' || previewTab === 'settings'
+  previewTab === 'history' || previewTab === 'timeMachine' || previewTab === 'workspace' || previewTab === 'analytics' || previewTab === 'sources' || previewTab === 'ai' || previewTab === 'privacy' || previewTab === 'settings'
     ? (previewTab as NavTab)
     : 'home';
 

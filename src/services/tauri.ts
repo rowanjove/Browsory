@@ -811,6 +811,17 @@ export const tauriApi = {
   },
 
   // G4: Versioned Offline Documents, Research Workspaces & Extension Pairing
+  previewSnapshotPage: (urlId: number, url: string) =>
+    invoke<ArrayBuffer>('preview_snapshot_page', { urlId, url }),
+
+  listSnapshotCatalog: async (query: string, offset: number): Promise<DocumentVersionSummary[]> => {
+    if (!isTauri) return [];
+    return invoke<DocumentVersionSummary[]>('list_snapshot_catalog', { query, offset });
+  },
+
+  readSnapshotImage: (versionId: number) =>
+    invoke<ArrayBuffer>('read_snapshot_image', { versionId }),
+
   saveDocumentVersion: async (payload: SaveDocumentVersionPayload): Promise<DocumentVersionSummary> => {
     return invoke<DocumentVersionSummary>('save_document_version', { payload });
   },

@@ -4,6 +4,7 @@ import { Sidebar } from './components/Layout/Sidebar';
 import { WindowBar } from './components/Layout/WindowBar';
 const RecallHomePage = React.lazy(() => import('./pages/Home/RecallHomePage').then((module) => ({ default: module.RecallHomePage })));
 const HistoryPage = React.lazy(() => import('./pages/History/HistoryPage').then((module) => ({ default: module.HistoryPage })));
+const TimeMachinePage = React.lazy(() => import('./pages/TimeMachine/TimeMachinePage'));
 const WorkspacePage = React.lazy(() => import('./pages/Workspace/WorkspacePage').then((module) => ({ default: module.WorkspacePage })));
 const AnalyticsPage = React.lazy(() => import('./pages/Analytics/AnalyticsPage').then((module) => ({ default: module.AnalyticsPage })));
 const SourcesPage = React.lazy(() => import('./pages/Sources/SourcesPage').then((module) => ({ default: module.SourcesPage })));
@@ -246,6 +247,7 @@ export const App: React.FC = () => {
           <React.Suspense fallback={<div role="status" className="flex-1 flex items-center justify-center text-sm text-slate-500">{t('history.loading')}</div>}>
             {currentTab === 'home' && <RecallHomePage />}
             {currentTab === 'history' && <HistoryPage />}
+            {currentTab === 'timeMachine' && <TimeMachinePage />}
             {currentTab === 'workspace' && <WorkspacePage />}
             {currentTab === 'analytics' && <AnalyticsPage />}
             {currentTab === 'sources' && <SourcesPage />}

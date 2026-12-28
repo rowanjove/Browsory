@@ -31,6 +31,8 @@ import { OfflineReaderModal } from './OfflineReaderModal';
 import { createRequestSequence } from '../../services/requestSequence';
 import { formatDurationCompact } from '../../utils/formatters';
 
+const SnapshotDialog = React.lazy(() => import('../../pages/TimeMachine/SnapshotDialog'));
+
 export const HistoryDetailDrawer: React.FC = () => {
   const {
     detailVisitId,
@@ -55,6 +57,7 @@ export const HistoryDetailDrawer: React.FC = () => {
   const [isCheckingHealth, setIsCheckingHealth] = useState(false);
   const [healthError, setHealthError] = useState<string | null>(null);
   const healthSequence = useRef(createRequestSequence());
+  const [snapshotVisit, setSnapshotVisit] = useState<number | null>(null);
   const [isOfflineReaderOpen, setIsOfflineReaderOpen] = useState(false);
   const [forgetPreview, setForgetPreview] = useState<ForgetPreview | null>(null);
   const [forgetIncludeVariants, setForgetIncludeVariants] = useState(false);
@@ -514,6 +517,15 @@ export const HistoryDetailDrawer: React.FC = () => {
             </div>
 
             <button
+              type="button"
+              onClick={() => setSnapshotVisit(detailData.id)}
+              className="flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-3 py-2 font-medium text-white hover:bg-blue-700"
+            >
+              <Clock size={15} />
+              {ui('网页时光机 · 保存与回看', 'Time Machine · Save & revisit')}
+            </button>
+
+            <button
               onClick={() => setIsOfflineReaderOpen(true)}
               className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/70 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 transition font-medium cursor-pointer text-xs"
               title={ui('查阅本地独立离线阅读索引与归档信息', 'Inspect local reading index & archived metadata')}
@@ -722,6 +734,12 @@ export const HistoryDetailDrawer: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {detailData && snapshotVisit === detailData.id && (
+        <React.Suspense fallback={null}>
+          <SnapshotDialog key={detailData.id} visit={detailData} onClose={() => setSnapshotVisit(null)} />
+        </React.Suspense>
       )}
 
       {/* Offline Reader Modal */}

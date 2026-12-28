@@ -308,3 +308,68 @@ test('AIPage endpoint classifier matches Rust backend loopback-only local bounda
   assert.equal(classifyEndpointMode('https://api.openai.com/v1').mode, 'cloud');
   assert.equal(classifyEndpointMode('').mode, 'unconfigured');
 });
+
+test('time machine accepts real text or a screenshot, not empty bookmarks or oversized content', () => {
+  const { validClip, decodePage, MAX_PAGE_BYTES } = loadModule('src/pages/TimeMachine/capture.ts', { TextEncoder, TextDecoder });
+  assert.equal(validClip('   ', false), false);
+  assert.equal(validClip('', true), true);
+  assert.equal(validClip('想留下的记忆', false), true);
+  assert.equal(validClip('记'.repeat(Math.ceil(MAX_PAGE_BYTES / 3)), true), false);
+  assert.equal(decodePage(new TextEncoder().encode('旧页面').buffer), '旧页面');
+  assert.throws(() => decodePage(new Uint8Array([0xff]).buffer));
+  assert.throws(() => decodePage(new ArrayBuffer(MAX_PAGE_BYTES + 1)));
+});
+
+test('time machine rejects disguised, oversized or excessive pixel count PNGs before decoding', () => {
+  const { validatePng, MAX_IMAGE_BYTES } = loadModule('src/pages/TimeMachine/capture.ts');
+  const bytes = new Uint8Array(33);
+  bytes.set([137, 80, 78, 71, 13, 10, 26, 10]);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(16, 1280);
+  view.setUint32(20, 720);
+  assert.doesNotThrow(() => validatePng(bytes.buffer));
+  view.setUint32(20, 30000);
+  assert.throws(() => validatePng(bytes.buffer));
+  assert.throws(() => validatePng(new TextEncoder().encode('<svg onload="alert(1)"/>').buffer));
+  assert.throws(() => validatePng(new ArrayBuffer(MAX_IMAGE_BYTES + 1)));
+});
+
+// The Ubuntu Actions image has Chrome. Local development does not require it.
+test('time machine extracts readable paragraphs in an inert browser template', async t => {
+  const { existsSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { pathToFileURL } = await import('node:url');
+  const { execFileSync } = await import('node:child_process');
+  const chrome = '/usr/bin/google-chrome';
+  if (!existsSync(chrome)) return t.skip('Google Chrome not installed');
+  const dir = mkdtempSync(join(tmpdir(), 'browsory-snapshot-'));
+  try {
+    const file = join(dir, 'test.html');
+    const source = readFileSync(new URL('src/pages/TimeMachine/capture.ts', root), 'utf8');
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    const input = '<head><title>Ignore</title></head><nav>menu</nav><main><h1>旧时光</h1>' +
+      '<p>想<b>留下</b> &amp; 回看</p><img src="pixel.png" alt="photo">' +
+      '<iframe src="frame.html"></iframe><script>window.ran = true</script>' +
+      '<form>private<input value="secret"></form><p hidden>hidden</p>' +
+      '<style>body{background:url(bg.png)}</style><div contenteditable>editing</div></main>';
+    writeFileSync(file, `<!doctype html><meta charset="utf-8"><body><script>
+      const exports = {};
+      ${outputText}
+      const result = exports.extractSnapshotText(${JSON.stringify(input).replaceAll('<', '\\u003c')});
+      setTimeout(() => {
+        document.body.textContent = JSON.stringify([result, !!window.ran,
+          performance.getEntriesByType('resource').map(r => r.name)]);
+      }, 300);
+    </script></body>`);
+    const dom = execFileSync(chrome, [
+      '--headless', '--disable-background-networking', '--disable-gpu',
+      '--user-data-dir=' + dir, '--dump-dom', '--virtual-time-budget=1200', pathToFileURL(file).href,
+    ], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+    assert.ok(dom.includes(JSON.stringify(['旧时光\n\n想留下 &amp; 回看\n\n[photo]', false, []])), dom);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

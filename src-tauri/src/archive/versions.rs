@@ -861,7 +861,10 @@ fn query_versions(
     };
     let (order_sql, limit_sql) = if let Some((_, offset)) = catalog {
         param_values.push(Box::new(i64::from(offset)));
-        ("ORDER BY dv.captured_at DESC, dv.id DESC", "LIMIT 51 OFFSET ?")
+        (
+            "ORDER BY dv.captured_at DESC, dv.id DESC",
+            "LIMIT 51 OFFSET ?",
+        )
     } else if url_id.is_some() || doc_uuid.is_some() {
         ("ORDER BY dv.version_number DESC", "")
     } else {

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import {
-  Compass, History, FolderKanban, BarChart3, Database, Sparkles, Settings,
+  Compass, History, Clock3, FolderKanban, BarChart3, Database, Sparkles, Settings,
   Lock, Activity, ShieldCheck, AlertTriangle, Search, RefreshCw, type LucideIcon,
 } from 'lucide-react';
 import { useAppStore } from '../../stores/useAppStore';
@@ -12,7 +12,7 @@ import { JobManagerModal } from './JobManagerModal';
 import { ChangelogModal } from './ChangelogModal';
 
 const links: [NavTab, LucideIcon][] = [
-  ['home', Compass], ['history', History], ['workspace', FolderKanban],
+  ['home', Compass], ['history', History], ['timeMachine', Clock3], ['workspace', FolderKanban],
   ['analytics', BarChart3], ['ai', Sparkles],
   ['sources', Database], ['privacy', ShieldCheck], ['settings', Settings],
 ];

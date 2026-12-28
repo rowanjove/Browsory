@@ -244,7 +244,7 @@ export interface UpdateCheckResult {
   auto_install_permitted?: boolean;
 }
 
-export type NavTab = 'home' | 'history' | 'workspace' | 'analytics' | 'sources' | 'ai' | 'privacy' | 'settings';
+export type NavTab = 'home' | 'history' | 'timeMachine' | 'workspace' | 'analytics' | 'sources' | 'ai' | 'privacy' | 'settings';
 
 export interface DomainStat {
   domain: string;
